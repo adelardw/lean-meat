@@ -1,0 +1,10 @@
+bee-lean, a checker for Lean 4 kernel exports
+Copyright 2026 ma4ypic4y
+
+Licensed under the MIT + NO CLAUDE License (MITNC-1.0, SPDX identifier
+LicenseRef-MITNC-1.0); see the file LICENSE. The third-party material named below
+keeps its own licence.
+
+src/prelude/ops_data.txt and some of the test files in tests/ contain
+definitions of Lean 4 (https://github.com/leanprover/lean4), written out by
+lean4export. Lean 4 is licensed under the Apache License, Version 2.0.

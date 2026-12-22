@@ -1,0 +1,14 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"4b0b4e960f459d46bcc702df65fcda065cba602f","version":"4.38.0-rc1"}}}
+{"in":1,"str":{"pre":0,"str":"g"}}
+{"in":2,"str":{"pre":0,"str":"a"}}
+{"ie":0,"sort":0}
+{"axiom":{"levelParams":[2],"name":1,"type":0,"isUnsafe":false}}
+{"in":3,"str":{"pre":0,"str":"h"}}
+{"in":4,"str":{"pre":0,"str":"x"}}
+{"ie":1,"forallE":{"binderInfo":"default","body":0,"name":4,"type":0}}
+{"axiom":{"levelParams":[2],"name":3,"type":1,"isUnsafe":false}}
+{"in":5,"str":{"pre":0,"str":"bad"}}
+{"ie":2,"const":{"name":3,"us":[0]}}
+{"ie":3,"const":{"name":1,"us":[0,0]}}
+{"ie":4,"app":{"arg":3,"fn":2}}
+{"def":{"levelParams":[],"name":5,"type":0,"value":4,"all":[5],"hints":{"regular":1},"safety":"safe"}}

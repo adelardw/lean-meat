@@ -1,0 +1,12 @@
+# the sources of this tree
+# binary sha256 ee6de38b768d04794bf2ec4cc8a5642b50d6c7723384b0f0ddac7f4cce39dc4b
+# file	exit	wall_s	rss_mb
+init-prelude	0	0.19	212.00
+init	0	4.77	867.99
+std	0	8.69	1526.44
+cslib	0	49.67	4736.98
+cedar	0	14.04	1752.94
+con-leche	0	17.23	1756.65
+reachability	0	2.51	703.25
+navier-stokes-euler	0	34.59	2992.38
+mathlib	0	145.89	9482.22

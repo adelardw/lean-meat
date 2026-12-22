@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the program that build.sh made, with the arguments given: ./run FILE
+here=${0%/*}; [ "$here" != "$0" ] || here=.
+exec "$here/target/bee-lean" "$@"
