@@ -81,7 +81,10 @@ fn lost() -> &'static mut Lost {
 const LNB: u32 = bits(16, 3);
 const WB: u32 = bits(16, 2);
 const IMT: usize = AT + STACK_ALL + (1 << 14);
-const NCT: usize = IMT + (64 << LMB);
+// 32 bytes of variables, 8 bytes of metadata and a 4-byte result.
+// Round to 16 bytes. The second slot may be unaligned for a YMM store.
+const STRIDE: usize = 48;
+const NCT: usize = IMT + (STRIDE << LMB);
 /// Keys of more than eight variables: a ring of slots, 32 bytes of head and eight windows. The head holds a number that
 /// is never given twice; an entry of the memo, and a frame that will write one, name slot and number, so a slot used
 /// again answers nobody (rule 11). The slot being filled has number 0.
@@ -211,7 +214,7 @@ pub(crate) fn loop_begin() {
 /// The engine's nodes are gone. The numbers of the wide keys go on.
 pub(crate) fn loop_forget() {
     lost().clear();
-    clear(IMT, (64 << LMB) + (16 << LNB))
+    clear(IMT, NCT - IMT + (16 << LNB))
 }
 #[cfg(any(audit, shadow))]
 pub(crate) fn asked() -> u64 {
@@ -772,8 +775,12 @@ std::arch::global_asm!(r"
 .endif
     xor rax, rbp
     imul rax, [r14 + {s_hash}]
+    .if {imshift} == 64
+    xor eax, eax
+    .else
     shr rax, {imshift}
-    and eax, -64
+    imul eax, eax, {stride}
+    .endif
     add rax, r14
     cmp [rax + 32], rbp
     jne .Lmiss\@
@@ -902,20 +909,19 @@ std::arch::global_asm!(r"
     jmp .Lengine\@
     # both parts are nodes of the file: so may be the whole
 .Lfile\@:
-    and ecx, [r14 + {s_fmask}]
-4:  mov ebp, [r12 + rcx * 4]
+    # Keep the original hash in ecx for an engine lookup after a file miss.
+    # Advance the file probe only after a collision.
+    mov esi, ecx
+4:  and esi, [r14 + {s_fmask}]
+    mov ebp, [r12 + rsi * 4]
     test ebp, ebp
-    je 5f
-    inc ecx
-    and ecx, [r14 + {s_fmask}]
+    je .Lengine\@
     cmp [r8 + rbp*8 + 8], rax
-    jne 4b
+    jne 5f
     cmp byte ptr [r8 + rbp*8 + {o_tag}], {app}
-    jne 4b
-    jmp .Largs\@
-5:  mov ecx, {app}
-    crc32 rcx, rax
-    jmp .Lengine\@
+    je .Largs\@
+5:  inc esi
+    jmp 4b
 .Lnotvar\@:
     cmp ebx, {sent}
     je .Lret\@
@@ -989,7 +995,7 @@ std::arch::global_asm!(r"
     vmovdqu ymm0, [r10 - 48]
     mov rax, [r10 - 8]
     mov rcx, [r10 - 16]
-    vmovdqa [rax], ymm0
+    vmovdqu [rax], ymm0
     mov [rax + 32], rcx
     mov [rax + 40], ebp
     sub r10, 48
@@ -1137,8 +1143,12 @@ std::arch::global_asm!(r"
 .endif
     xor rax, rbp
     imul rax, [r14 + {s_hash}]
+    .if {imshift} == 64
+    xor eax, eax
+    .else
     shr rax, {imshift}
-    and eax, -64
+    imul eax, eax, {stride}
+    .endif
     add rax, r14
     cmp [rax + 32], rbp
     jne 6f
@@ -1207,7 +1217,7 @@ LKE_IGO lke_go_levels lke_more_levels 1 0
 LKE_IGO lke_go_context lke_more_context 0 1
 ",
     nodes = const BASE, imt = const IMT, etab_at = const ETAB_AT, engine_bits = const (E0 as u64 | (E0 as u64) << 32), ftab_at = const FTAB_AT, nu = const NU, masks = const MASKS, nct = const (NCT - IMT),
-    wide = const (WIDE - IMT), wend = const (WIDE_END - IMT), wslot = const WSLOT, imshift = const (64 - 6 - LMB as i32), lnmask = const (1u32 << LNB) - 1, cmask = const (1u32 << CMB) - 1,
+    wide = const (WIDE - IMT), wend = const (WIDE_END - IMT), wslot = const WSLOT, stride = const STRIDE, imshift = const (64 - LMB as i32), lnmask = const (1u32 << LNB) - 1, cmask = const (1u32 << CMB) - 1,
     etab = const offset_of!(Kernel, ex.etab), neng = const offset_of!(Kernel, ex.neng), efull = const offset_of!(Kernel, ex.efull), makes = const !cfg!(narrow) as u32,
     o_range = const offset_of!(Rec, range), o_tag = const offset_of!(Rec, tag), o_flags = const offset_of!(Rec, flags), o_work = const offset_of!(Rec, work), o_head = const offset_of!(Rec, head),
     s_mult = const so(offset_of!(Side, mult)), s_hash = const so(offset_of!(Side, hash)), s_left = const so(offset_of!(Side, left)), s_keep = const so(offset_of!(Side, keep)), s_work = const so(offset_of!(Side, work)), s_one = const so(offset_of!(Side, one)), s_top = const so(offset_of!(Side, top)),
