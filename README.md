@@ -19,7 +19,12 @@ bash tests/run.sh
 
 The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187#limits).
 
-## New local changes
+## 0.1.2
+
+* Both evaluators handle zero and one raised to every positive exponent through 2³² − 1. Zero raised to zero remains one. Larger bases retain the previous resource budget.
+* Short equality cache entries compare their first four words, including length and generation. Longer entries still compare all remaining words.
+
+## 0.1.1
 
 * The literal table stores one digest per immutable big natural. Keys compare every limb when digests coincide. OR and XOR operate on four limbs at a time with a scalar tail.
 * Substitution and free variable abstraction return trivial answers before entering recursive functions. The wide-variable search stops when the minimum possible index has been found.
@@ -28,18 +33,18 @@ The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative 
 ## Earlier changes
 
 * Nested inductives now check the parameter prefix of a direct recursive argument even when the enclosing container has no field of that parameter type. This aligns the verdict on nested-nonuniform-param with Lean. Other shapes of nested argument still rely on the inherited checks.
-* The bundled compiler profile was collected on the Lake export from Lean 4.36.0 using Rust 1.99.1. See arena/train.sh for the procedure. The build reuses the upstream symbol naming convention for profile matching. The profile targets throughput on libraries. The profile predates the last two optimization commits. See BENCHMARKS.md for exact coverage.
+* The bundled compiler profile was collected on the Lake export from Lean 4.36.0 using Rust 1.99.1. See arena/train.sh for the procedure. The build reuses the upstream symbol naming convention for profile matching. The profile targets throughput on libraries. The profile predates several optimizations. See BENCHMARKS.md for exact coverage.
 
 * The fast reader keeps operands in an existing SIMD register while resolving a collision and postpones the second set load until needed.
 * The file table starts with twice as many slots within the original size bounds. Growth still starts at two-thirds occupancy. This trades memory for fewer probes.
-* The cache of positive equality answers grows from 131072 to 1048576 entries. The key length selects groups of 4, 8 or 16 words to hash. A hit still requires all 16 words to match.
+* The cache of positive equality answers grows from 131072 to 1048576 entries. The key length selects groups of 4, 8 or 16 words to hash. A hit requires every occupied word to match.
 * The initial equality comparison reuses the variable lookups already completed by Kernel::one. Recursive comparisons and audit entry points retain their lookups.
 
 The checker has no persistent state between executions. No test names, expected answers or export hashes enter the checker. The hardware benchmark script checks the input digest outside the measured process.
 
 ## Local Arena integration
 
-Use [Arena revision 45589cc9](https://github.com/leanprover/lean-kernel-arena/tree/45589cc9cf94e5714a95c1d96b04bc58a35e8c04). Copy this source directory to checkers/lean-meat in a local Arena checkout, excluding target. Copy arena/lean-meat.yaml to checkers/lean-meat.yaml. From the Arena checkout run
+Use [Arena revision a494a54c](https://github.com/leanprover/lean-kernel-arena/tree/a494a54c366213c1e6d23bcf1b019c98fcdd880d). Copy this source directory to checkers/lean-meat in a local Arena checkout, excluding target. Copy arena/lean-meat.yaml to checkers/lean-meat.yaml. From the Arena checkout run
 
 ```sh
 uv run lka.py build-checker lean-meat

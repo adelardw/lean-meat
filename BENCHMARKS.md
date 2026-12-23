@@ -1,4 +1,10 @@
-# Local benchmark for the next lean-meat build
+# lean-meat 0.1.2
+
+The 0.1.2 build at 80355c1 uses the same Rust 1.99.1 toolchain, Lake profile and QEMU guest instruction counter as the 0.1.1 measurements below. The profile matched 507 of 528 functions, with 10 mismatches. One local Mathlib run used 132,471,325,817 guest instructions, down 0.27% from 0.1.1 and 2.33% from bee-lean. Peak RSS under emulation was 11,484,248 KiB. Native speed was not measured.
+
+All 505 inputs matched the SHA-256 digests in [Arena snapshot a494a54c](https://github.com/leanprover/lean-kernel-arena/tree/a494a54c366213c1e6d23bcf1b019c98fcdd880d). The checker gave 492 correct fixed answers and 12 permitted answers, declining bugs/bvar-index-overflow because of the binder depth limit. The previous false rejection on other/nat-pow-base-zero-one is fixed. Both negative power tests and a damaged Init export were rejected. All 39 unit tests passed.
+
+## Previous local benchmark for 0.1.1
 
 All three executables ran on the same inputs with the same QEMU 10.0.13 linux-user guest instruction counter. The builds used rustc 1.99.1 and x86-64-v3 with ADX. The host was ARM64. The baseline uses bee-lean f7d7975, the published fork uses edcebcf and the candidate includes the changes up to f847989. Counted blocks may overcount instructions on early exits. The timings of overlapping emulated runs are unsuitable for native speed claims. There are no official scores for this candidate.
 
