@@ -238,8 +238,11 @@ impl Kernel {
                 LET => r.c,
                 _ => continue,
             };
-            if nd(body).range >= RANGE_MAX {
-                limit(&format!("AUDIT: the binder {n} over a full range"))
+            if nd(body).range == RANGE_MAX {
+                let left = nd(body).extent() - 1;
+                if (r.range as u32) < left.min(RANGE_MAX as u32) {
+                    limit("AUDIT: truncated binder range")
+                }
             }
         }
         if !self.facts.alone {

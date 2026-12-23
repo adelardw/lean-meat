@@ -244,7 +244,7 @@ impl Kernel {
             return n;
         }
         if r.tag == BVAR {
-            if r.range == RANGE_MAX {
+            if r.a as usize >= crate::clo::DEPTH {
                 limit("too many open binders")
             }
             return if TH { self.e_slot(p, r.a) } else { unsafe { *p.sub(r.a as usize) } };
@@ -357,7 +357,7 @@ impl Kernel {
         }
         let (p0, v) = (self.en.ptop, m.trailing_zeros());
         self.e_deep();
-        for i in (0..r.range as u32).rev() {
+        for i in (0..r.extent()).rev() {
             let x = if i == v {
                 self.mk_sort(0)
             } else if r.mask >> i & 1 != 0 {
@@ -503,7 +503,7 @@ impl Kernel {
             }
             if next != 0 && state != 3 {
                 let r = nd(next);
-                if r.range as u32 <= d && (ls == 0 || r.flags & F_LP == 0) {
+                if r.extent() <= d && (ls == 0 || r.flags & F_LP == 0) {
                     v = next
                 } else if r.tag == BVAR {
                     v = *p.sub((r.a - d) as usize)
@@ -606,7 +606,7 @@ impl Kernel {
     unsafe fn l_redex<const K: u8>(&mut self, n: u32, t: *mut u32, p: *const u32, ls: u32) -> (u32, *mut u32) {
         self.e_deep();
         let p0 = self.en.ptop;
-        let have = nd(n).range as u32;
+        let have = nd(n).extent();
         for i in (0..have).rev() {
             self.e_push_pool(*p.sub(i as usize))
         }
