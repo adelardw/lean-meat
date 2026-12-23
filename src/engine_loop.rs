@@ -82,9 +82,11 @@ const LNB: u32 = bits(16, 3);
 const WB: u32 = bits(16, 2);
 const IMT: usize = AT + STACK_ALL + (1 << 14);
 // 32 bytes of variables, 8 bytes of metadata and a 4-byte result.
-// Round to 16 bytes. The second slot may be unaligned for a YMM store.
-const STRIDE: usize = 48;
-const NCT: usize = IMT + (STRIDE << LMB);
+// Slots only require u32 alignment. Use unaligned vector stores and
+// align the next table independently, including the single-slot build.
+const STRIDE: usize = 44;
+const NCT: usize = IMT + (((STRIDE << LMB) + 63) & !63usize);
+const _: () = assert!(STRIDE % 4 == 0 && NCT % 64 == 0 && WIDE % 32 == 0);
 /// Keys of more than eight variables: a ring of slots, 32 bytes of head and eight windows. The head holds a number that
 /// is never given twice; an entry of the memo, and a frame that will write one, name slot and number, so a slot used
 /// again answers nobody (rule 11). The slot being filled has number 0.
