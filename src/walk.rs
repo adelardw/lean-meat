@@ -1188,7 +1188,8 @@ impl Kernel {
     /// environment, or the cell.
     #[inline(always)]
     fn half(&self, x: Cl, key: &mut Key, n: &mut usize, all: &mut u32) -> Option<(bool, u32)> {
-        if is_ctx(x.e) || x.n == 0 || x.e == 0 {
+        // Environment IDs are multiples of EU. Zero and all context IDs form a prefix.
+        if x.e <= ctx_env(DEPTH) || x.n == 0 {
             let v = self.word([x.n, x.e], all);
             return if v == NONE { None } else { Some((false, (v >> 32) as u32)) };
         }
@@ -1261,34 +1262,27 @@ fn two(a: u32, b: u32) -> u64 {
 const PLACES: usize = if cfg!(tiny) { 2 } else { 1 << 20 };
 /// Questions of this run that were answered with yes; all zero: none (a question has a length). An entry is compared
 /// whole.
-static mut ASKED: [Key; PLACES] = [[0; WORDS]; PLACES];
+#[repr(align(64))]
+struct AlignedKeys([Key; PLACES]);
+static mut ASKED: AlignedKeys = AlignedKeys([[0; WORDS]; PLACES]);
 #[inline(always)]
 fn place(key: &Key) -> &'static mut Key {
-    // Hash only occupied groups. The length in key[2] is part of the key.
-    // Every occupied word must match, including the length and era.
+    // Two independent CRC chains. The tail is zero-padded for short keys.
+    // Hash collisions always require a full key comparison.
     use std::arch::x86_64::_mm_crc32_u64;
-    let mut h = 0;
-    for &w in &key[..4] {
-        h = unsafe { _mm_crc32_u64(h, w) };
+    let (mut h, mut tail) = (0, 0);
+    for i in 0..4 {
+        h = unsafe { _mm_crc32_u64(h, key[i]) };
+        tail = unsafe { _mm_crc32_u64(tail, key[i + 4]) };
     }
-    if key[2] >> 32 > 4 {
-        for &w in &key[4..8] {
-            h = unsafe { _mm_crc32_u64(h, w) };
-        }
-    }
-    unsafe { &mut *std::ptr::addr_of_mut!(ASKED[h as usize & (PLACES - 1)]) }
+    let h = h ^ tail.rotate_left(11);
+    unsafe { &mut *std::ptr::addr_of_mut!(ASKED.0[h as usize & (PLACES - 1)]) }
 }
 #[inline(always)]
 fn alike(a: &Key, b: &Key) -> bool {
-    // The first four words include the length. Both keys are zero-padded,
-    // so once this group matches a short question has no remaining payload.
-    if a[..4] != b[..4] {
-        return false;
-    }
-    if a[2] >> 32 <= 4 {
-        return true;
-    }
-    a[4..] == b[4..]
+    // Both halves belong to one cache line in ASKED. Include the length,
+    // era and all zero padding, even on a short key.
+    (a[..4] == b[..4]) & (a[4..] == b[4..])
 }
 
 #[cfg(test)]
