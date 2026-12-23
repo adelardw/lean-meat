@@ -2037,3 +2037,34 @@ print("OK", n)
         }
     }
 }
+
+#[test]
+fn limb_boundaries_match_scalar() {
+    let make = |n: usize, seed: u64| Nat {
+        limbs: (0..n).map(|i| seed.rotate_left(i as u32) | 1).collect(),
+    };
+    for n in 0..=65 {
+        let a = make(n, 0x8192_a3b4_c5d6_e7f8);
+        let expected = a.limbs.iter().fold(n as u64, |h, &x| unsafe {
+            std::arch::x86_64::_mm_crc32_u64(h, x)
+        });
+        assert_eq!(a.literal_digest(), expected);
+        for m in 0..=65 {
+            let b = make(m, 0x1010_ffa0_344a_bc3a);
+            for (lhs, rhs) in [(&a, &b), (&a, &a)] {
+                let mut or = Vec::new();
+                let mut xor = Vec::new();
+                for i in 0..lhs.limbs.len().max(rhs.limbs.len()) {
+                    let x = lhs.limbs.get(i).copied().unwrap_or(0);
+                    let y = rhs.limbs.get(i).copied().unwrap_or(0);
+                    or.push(x | y);
+                    xor.push(x ^ y);
+                }
+                trim(&mut or);
+                trim(&mut xor);
+                assert_eq!(lhs.or(rhs).limbs, or);
+                assert_eq!(lhs.xor(rhs).limbs, xor);
+            }
+        }
+    }
+}

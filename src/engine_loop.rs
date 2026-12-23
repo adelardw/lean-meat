@@ -419,7 +419,7 @@ impl Kernel {
                     state = 1
                 }
                 C_LOST => {
-                    if let Some(&y) = lost().get(&self.l_key(n, d, p, ls)) {
+                    if let Some(y) = self.with_key(n, d, p, ls, |key| lost().get(key).copied()) {
                         t = t.sub(if K == 2 { 5 } else { 13 });
                         v = y
                     } else {
@@ -447,7 +447,7 @@ impl Kernel {
                         if lost().len() >= LOST_MAX {
                             limit("one check makes too many terms")
                         }
-                        lost().insert(self.l_key(m, d, p, ls), v);
+                        self.with_key(m, d, p, ls, |key| lost().insert(key.into(), v));
                         let e = t.sub(2).cast::<u64>().read_unaligned();
                         if K == 2 {
                             *(e as *mut [u32; 4]) = [*t.sub(4), *t.sub(3), d, v];
@@ -533,17 +533,23 @@ impl Kernel {
             }
         }
     }
-    /// The whole question, for the table that grows.
+    /// The complete key fits on the stack. Its header is followed by at most
+    /// one word per set bit of the 64-bit mask. Only an insertion needs ownership.
     #[inline(never)]
-    unsafe fn l_key(&self, n: u32, d: u32, p: *const u32, ls: u32) -> Box<[u32]> {
+    unsafe fn with_key<T>(&self, n: u32, d: u32, p: *const u32, ls: u32, use_key: impl FnOnce(&[u32]) -> T) -> T {
         let r = nd(n);
-        let mut k = vec![n, d, if r.flags & F_LP != 0 { ls } else { 0 }];
+        let mut key = [0u32; 3 + u64::BITS as usize];
+        key[0] = n;
+        key[1] = d;
+        key[2] = if r.flags & F_LP != 0 { ls } else { 0 };
+        let mut len = 3;
         let mut m = r.mask >> d;
         while m != 0 {
-            k.push(*p.sub(m.trailing_zeros() as usize));
-            m &= m - 1
+            key[len] = *p.sub(m.trailing_zeros() as usize);
+            len += 1;
+            m &= m - 1;
         }
-        k.into_boxed_slice()
+        use_key(&key[..len])
     }
     /// A constant or sort with its levels put in; the small memo keeps it.
     #[inline(never)]

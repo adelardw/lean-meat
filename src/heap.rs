@@ -1106,3 +1106,15 @@ macro_rules! asks {
     }};
 }
 pub(crate) use asks;
+
+#[test]
+fn literal_table_resolves_digest_collisions() {
+    let a = Rc::new(Nat::from_u64(1).shl(100));
+    let b = Rc::new(Nat::from_u64(3).shl(100));
+    let mut table = crate::name::TextMap::default();
+    table.insert(Literal(17, a.clone()), 1u32);
+    table.insert(Literal(17, b.clone()), 2);
+    table.reserve(4096);
+    assert_eq!(table.get(&Literal(17, Rc::new((*a).clone()))), Some(&1));
+    assert_eq!(table.get(&Literal(17, b)), Some(&2));
+}
