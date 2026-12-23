@@ -903,7 +903,17 @@ unsafe fn app_facts(to: *mut Rec, a: u32, b: u32) {
 impl Rec {
     #[inline(always)]
     pub(crate) fn extent(&self) -> u32 {
-        if self.range < RANGE_MAX { self.range as u32 } else { exact_extent(self) }
+        if self.range < RANGE_MAX {
+            self.range as u32
+        } else {
+            exact_extent(self)
+        }
+    }
+
+    // A compact span larger than the depth already proves an open term.
+    #[inline(always)]
+    pub(crate) fn bound_by(&self, depth: u32) -> bool {
+        self.range as u32 <= depth && (self.range != RANGE_MAX || exact_extent(self) <= depth)
     }
 }
 
@@ -912,6 +922,11 @@ impl Rec {
 fn exact_extent(root: &Rec) -> u32 {
     // Only traverse saturated children. An unsaturated child is exact,
     // including the effect of every binder below it.
+    // Bound cumulative work when many consecutive binders saturate.
+    // The checker processes one export per process on a single thread.
+    thread_local! {
+        static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(1 << 24) };
+    }
     let mut seen = std::collections::HashSet::new();
     let mut stack = Vec::new();
     let mut top = 0u32;
@@ -926,7 +941,15 @@ fn exact_extent(root: &Rec) -> u32 {
             _ => limit("unexpected saturated expression"),
         }
         loop {
-            let Some((x, depth)) = stack.pop() else { return top };
+            let Some((x, depth)) = stack.pop() else {
+                LEFT.with(|left| {
+                    let Some(rest) = left.get().checked_sub(seen.len() + 1) else {
+                        limit("deep expression traversal budget exhausted")
+                    };
+                    left.set(rest);
+                });
+                return top;
+            };
             r = nd(x);
             d = depth;
             if r.range < RANGE_MAX {

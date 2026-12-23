@@ -114,7 +114,7 @@ impl Kernel {
     #[inline(always)]
     pub(crate) fn e_sub(&mut self, n: u32, p: *const u32, ls: u32, d: u32) -> u32 {
         let r = nd(n);
-        if r.extent() <= d && (ls == 0 || r.flags & F_LP == 0) {
+        if r.bound_by(d) && (ls == 0 || r.flags & F_LP == 0) {
             return n;
         }
         if r.tag == BVAR {
@@ -199,7 +199,7 @@ impl Kernel {
                     // nodes of the context: the cell of the lowest variable names all of them, at any depth; 0 when
                     // none is read (a wide mask may name some all the same)
                     key = [
-                        if m == 0 || r.extent() <= d { 0 } else { *self.en.cid.get_unchecked(pos - s0 as usize) },
+                        if m == 0 || r.bound_by(d) { 0 } else { *self.en.cid.get_unchecked(pos - s0 as usize) },
                         u32::MAX,
                         0,
                         0,
@@ -297,7 +297,7 @@ impl Kernel {
     #[inline(always)]
     pub(crate) fn e_sub_ctx(&mut self, n: u32, p: *const u32, d: u32) -> u32 {
         let r = nd(n);
-        if r.extent() <= d {
+        if r.bound_by(d) {
             return n;
         }
         // a wide mask may name variables the node does not have
@@ -345,7 +345,7 @@ impl Kernel {
                 let (mut x, mut k) = (n, p0);
                 loop {
                     let y = nd(x);
-                    if y.tag != APP || y.extent() <= d {
+                    if y.tag != APP || y.bound_by(d) {
                         break;
                     }
                     self.en.pool[k] = y.b;
@@ -382,7 +382,7 @@ impl Kernel {
                 let mut k = p0;
                 loop {
                     let y = nd(x);
-                    if y.tag != APP || y.extent() <= d && (ls == 0 || y.flags & F_LP == 0) {
+                    if y.tag != APP || y.bound_by(d) && (ls == 0 || y.flags & F_LP == 0) {
                         break;
                     }
                     self.en.pool[k] = y.b;
@@ -706,8 +706,11 @@ impl Kernel {
                 self.e_sync(len - 1 - i)
             }
         }
-        if r.extent() > len { limit("context shorter than the expression range") }
-        for j in crate::heap::MASK_BITS..r.extent() {
+        let extent = r.extent();
+        if extent > len {
+            limit("context shorter than the expression range")
+        }
+        for j in crate::heap::MASK_BITS..extent {
             self.e_sync(len - 1 - j)
         }
     }

@@ -350,7 +350,7 @@ impl Kernel {
     #[inline(always)]
     fn low(&self, n: u32, d: u32) -> u32 {
         let r = nd(n);
-        if r.extent() <= d {
+        if r.bound_by(d) {
             return NONE32;
         }
         if r.flags & F_WIDE == 0 {

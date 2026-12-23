@@ -503,7 +503,7 @@ impl Kernel {
             }
             if next != 0 && state != 3 {
                 let r = nd(next);
-                if r.extent() <= d && (ls == 0 || r.flags & F_LP == 0) {
+                if r.bound_by(d) && (ls == 0 || r.flags & F_LP == 0) {
                     v = next
                 } else if r.tag == BVAR {
                     v = *p.sub((r.a - d) as usize)
