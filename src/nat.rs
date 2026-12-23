@@ -1281,6 +1281,27 @@ fn to_dec_rec(n: &Nat, powers: &mut Vec<Nat>) -> String {
 }
 
 impl Nat {
+    /// Visit every limb. Explicit blocks avoid a branch per word in cold-profile builds.
+    #[inline(never)]
+    pub(crate) fn literal_digest(&self) -> u64 {
+        use std::arch::x86_64::_mm_crc32_u64;
+        let mut h = self.limbs.len() as u64;
+        let mut blocks = self.limbs.chunks_exact(16);
+        // SSE4.2 is part of the checker's x86-64-v3 target.
+        unsafe {
+            for b in &mut blocks {
+                macro_rules! fold {
+                    ($($i:literal),*) => { $(h = _mm_crc32_u64(h, b[$i]);)* };
+                }
+                fold!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            }
+            for &x in blocks.remainder() {
+                h = _mm_crc32_u64(h, x);
+            }
+        }
+        h
+    }
+
     pub fn limb_count(&self) -> usize {
         self.limbs.len()
     }
@@ -1591,8 +1612,22 @@ impl Nat {
             return Nat { limbs: Vec::new() };
         }
         let mut out = long.clone();
-        for i in 0..short.len() {
+        // Use the common prefix only. The remainder of the longer operand is unchanged.
+        let mut i = 0;
+        while short.len() - i >= 4 {
+            use std::arch::x86_64::*;
+            // Both slices contain the next four limbs. No alignment is assumed.
+            unsafe {
+                let p = out.as_mut_ptr().add(i).cast::<__m256i>();
+                let x = _mm256_loadu_si256(p);
+                let y = _mm256_loadu_si256(short.as_ptr().add(i).cast::<__m256i>());
+                _mm256_storeu_si256(p, _mm256_or_si256(x, y));
+            }
+            i += 4;
+        }
+        while i < short.len() {
             out[i] |= short[i];
+            i += 1;
         }
         trim(&mut out);
         Nat { limbs: out }
@@ -1604,8 +1639,22 @@ impl Nat {
             return Nat { limbs: Vec::new() };
         }
         let mut out = long.clone();
-        for i in 0..short.len() {
+        // Use the common prefix only. The remainder of the longer operand is unchanged.
+        let mut i = 0;
+        while short.len() - i >= 4 {
+            use std::arch::x86_64::*;
+            // Both slices contain the next four limbs. No alignment is assumed.
+            unsafe {
+                let p = out.as_mut_ptr().add(i).cast::<__m256i>();
+                let x = _mm256_loadu_si256(p);
+                let y = _mm256_loadu_si256(short.as_ptr().add(i).cast::<__m256i>());
+                _mm256_storeu_si256(p, _mm256_xor_si256(x, y));
+            }
+            i += 4;
+        }
+        while i < short.len() {
             out[i] ^= short[i];
+            i += 1;
         }
         trim(&mut out);
         Nat { limbs: out }

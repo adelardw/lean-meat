@@ -315,6 +315,16 @@ pub fn hash(tag: u8, a: u32, b: u32, c: u32) -> usize {
     }
 }
 
+// Keep the digest beside the immutable literal so table growth never rereads its limbs.
+// Equal hashes still require equality of the complete natural number.
+#[derive(PartialEq, Eq)]
+struct Literal(u64, Rc<Nat>);
+impl std::hash::Hash for Literal {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
+    }
+}
+
 pub struct Exprs {
     /// ids of the file in use, 0 included: the next file node gets this id
     pub nfile: u32,
@@ -339,7 +349,7 @@ pub struct Exprs {
     /// a constant with the name of a native operation is not Lean's (prelude.rs, enable): it is unfolded, however long
     /// the numbers are
     pub foreign: bool,
-    lit_big: crate::name::TextMap<Rc<Nat>, u32>,
+    lit_big: crate::name::TextMap<Literal, u32>,
     pub strs: Vec<Box<str>>,
     lit_str: crate::name::TextMap<Box<str>, u32>,
     pub bytes: Vec<Box<[u8]>>,
@@ -996,16 +1006,18 @@ impl Kernel {
             return self.mk_nat64(v);
         }
         let ex = &mut self.ex;
-        let i = match ex.lit_big.get(&n) {
-            Some(&i) => i,
-            None => {
+        use std::collections::hash_map::Entry;
+        let i = match ex.lit_big.entry(Literal(n.literal_digest(), n)) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let n = &e.key().1;
                 let i = ex.bigs.len() as u32;
                 ex.long += n.bits() / 8;
                 if ex.long > LONG && ex.foreign {
                     limit("long numbers under an operation that is not Lean's")
                 }
                 ex.bigs.push(n.clone());
-                ex.lit_big.insert(n, i);
+                e.insert(i);
                 i
             }
         };
