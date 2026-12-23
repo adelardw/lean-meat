@@ -7,7 +7,7 @@
 //! collected differences are looked at when the run of such lines ends, before anybody uses a node. If there is one,
 //! all lines of the run are taken back and read again with the cursor (`read_line`) and the plain reader, which alone
 //! refuses. Until then a handler may compute nonsense, but it cannot leave the tables: a child's id has at most 32
-//! bits, and NODES, LPSETS and PIB can be read for all of them; what is written goes to the run's own nodes.
+//! bits, and NODES and LPSETS can be read for all of them; what is written goes to the run's own nodes.
 //!
 //! A child must be an earlier line: a record that is not there yet is zero and lacks F_OK, which is collected as well.
 use crate::facts::*;
@@ -246,7 +246,7 @@ impl Run {
             inout("eax") why, out("ecx") a, out("edx") b,
             inout("rdi") self.q, inout("rsi") self.j,
             in("r8") self.nodes, in("r9") self.lps, in("r10") self.li,
-            in("r11") NODES, in("r12") LPSETS, in("r13") PIB, in("r14") CLASS, in("r15") (*self.sets).unions.as_ptr(),
+            in("r11") NODES, in("r12") LPSETS, in("r14") CLASS, in("r15") (*self.sets).unions.as_ptr(),
             in("ymm8") self.other, in("ymm9") self.first, in("ymm10") self.up,
             inout("ymm11") self.ok, inout("ymm12") self.most, inout("ymm13") self.bad_text, inout("ymm14") self.bad, inout("ymm15") self.text,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _, out("ymm6") _,
@@ -441,9 +441,6 @@ impl Run {
         }
         (p.add(8) as *mut u64).write_unaligned(_mm_cvtsi128_si64(n) as u64);
         *(p.add(20) as *mut u32) = own;
-        if TAG == PI {
-            *pib(own) = body
-        }
         self.set_union(f, a);
         (*self.ex).enter(own);
         self.q = b.add(e + 3);
@@ -697,7 +694,7 @@ extern "C" {
 // One handler for each pair of digit counts, 41 instructions each with the jump to the next (counted here, not by the
 // machine). The compiler made 80 of the same steps: it moves what 81 branches have in common to one place, and pays
 // with registers.
-//   rdi q   rsi j   r8 nodes   r9 lps   r10 li   r11 NODES   r12 LPSETS   r13 PIB   r14 CLASS   r15 unions
+//   rdi q   rsi j   r8 nodes   r9 lps   r10 li   r11 NODES   r12 LPSETS   r14 CLASS   r15 unions
 //   ymm8 other   ymm9 first   ymm10 up   ymm11 ok   ymm13 bad_text   ymm14 bad   ymm15 text
 std::arch::global_asm!(
     ".macro LKE_NEXT table",
@@ -880,9 +877,6 @@ std::arch::global_asm!(
     "  vpaddusb ymm5, ymm5, [{K} + \\tag\\()_record]",
     "  vpblendd ymm5, ymm5, ymm2, 0x0C",
     "  vmovdqa [r8 + rsi*8], ymm5",
-    ".ifc \\tag, pi",
-    "  vpextrd dword ptr [r13 + rbx], xmm2, 1",
-    ".endif",
     "  mov [r8 + rsi*8 + 20], ebx",
     "  test dword ptr [r8 + rsi*8 + 26], 0x100FFFF", // closed, and no parameter of a level: no work
     "  jnz 2f",
@@ -934,8 +928,14 @@ std::arch::global_asm!(
     "  vpblendd ymm5, ymm5, ymm2, 0x0C", // fn and arg
     "  vmovdqa [r8 + rsi*8], ymm5",
     "  mov edx, [r11 + rax*8 + 16]", // td
-    "  mov edx, [r13 + rdx]",
+    // joined() leaves c zero. Only a Pi contributes a body. The speculative
+    // index can be any u32, just like the child loads above. Invalid children
+    // and functions without F_TD still go through children() or rollback.
+    "  cmp byte ptr [r11 + rdx*8 + 28], {PI}",
+    "  jne 6f",
+    "  mov edx, [r11 + rdx*8 + 12]",
     "  mov [r8 + rsi*8 + 16], edx",
+    "6:",
     "  LKE_ENTER {APP}",
     "  LKE_SETS rax, rcx, chain",
     ".endm",
@@ -1604,7 +1604,6 @@ impl Kernel {
         unsafe {
             clear(rec(first) as usize, n * 32);
             clear(lps(first) as usize, n * 4);
-            clear(pib(first) as usize, n * 4);
         }
         self.ex.nfile = first;
         if self.facts.unknown >= first {
