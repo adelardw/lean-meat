@@ -35,7 +35,7 @@
 //!   exact on both sides (`pair`: the other side has to have the same number; `f_slow`); else `nargs()`, which counts.
 //! - `mask` (64 bits, narrow 8): the last bit is "this one or a higher one", and then F_WIDE is set, also after the
 //!   variable is bound. With F_WIDE the mask is not read (`f_node`, `f_known`).
-//! - `range` (full at 65,535): asked only whether it is 0; a node that would pass the end ends the program (heap.rs).
+//! - `range` (full at 65,535): only zero vs nonzero matters here.
 //! - `work` (full at 255): asked only whether it is at least `WORK`; it decides which pairs are remembered, never an
 //!   answer.
 //! - `Info.pmask` (64 bits, narrow 4): a bit that is missing says "not known to be a proof", and the argument is

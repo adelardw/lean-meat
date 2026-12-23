@@ -409,7 +409,14 @@ impl Kernel {
         // the variables that matter; bit 0 is the pair of cells at hand
         let mut m = r.mask >> r.mask.trailing_zeros();
         let (mut x, mut y) = (old, new);
+        // Rechecking a small open term costs less than following a long
+        // chain of dependent let values. Exhaustion means a cache miss.
+        let mut budget = 32;
         loop {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
             let (a, b) = (&cells[x as usize], &cells[y as usize]);
             if m & 1 != 0 {
                 if a.dom != b.dom || a.val != b.val {
