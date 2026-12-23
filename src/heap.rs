@@ -339,6 +339,9 @@ pub struct Exprs {
     /// a constant with the name of a native operation is not Lean's (prelude.rs, enable): it is unfolded, however long
     /// the numbers are
     pub foreign: bool,
+    /// a native operation was left as it is because of a limit of ours (`native::Long::Over`): from now on a "no" may
+    /// be wrong, and the file is declined where it would be rejected. Never cleared: memos outlive a declaration.
+    pub unknown: bool,
     lit_big: crate::name::TextMap<Rc<Nat>, u32>,
     pub strs: Vec<Box<str>>,
     lit_str: crate::name::TextMap<Box<str>, u32>,
@@ -456,6 +459,7 @@ impl Exprs {
             bigs: vec![],
             long: 0,
             foreign: false,
+            unknown: false,
             lit_big: Default::default(),
             strs: vec![],
             lit_str: Default::default(),

@@ -41,21 +41,21 @@ Our counts, **not the arena's**. The arena shows time as instructions divided by
 | `init-prelude` | 4 | accepted | [0.069](results/init-prelude.json) | 0.01 | 212 | 0.2 |
 | `init` | 397 | accepted | [6.348](results/init.json) | 1.1 | 868 | 4.8 |
 | `std` | 699 | accepted | [11.046](results/std.json) | 1.8 | 1,526 | 8.7 |
-| `cslib` | 2,754 | accepted | [43.409](results/cslib.json) | 7.2 | 4,737 | 49.7 |
-| `cedar` | 905 | accepted | [14.219](results/cedar.json) | 2.4 | 1,753 | 14.0 |
-| `con-leche` | 735 | accepted | [34.220](results/con-leche.json) | 5.7 | 1,757 | 17.2 |
+| `cslib` | 2,754 | accepted | [43.407](results/cslib.json) | 7.2 | 4,737 | 49.7 |
+| `cedar` | 905 | accepted | [14.222](results/cedar.json) | 2.4 | 1,753 | 14.0 |
+| `con-leche` | 735 | accepted | [34.221](results/con-leche.json) | 5.7 | 1,757 | 17.2 |
 | `reachability` | 19 | accepted | [4.640](results/reachability.json) | 0.8 | 703 | 2.5 |
-| `navier-stokes-euler` | 1,560 | accepted | [34.432](results/navier-stokes-euler.json) | 5.7 | 2,992 | 34.6 |
-| `mathlib` | 6,745 | accepted | [134.931](results/mathlib.json) | 22.5 | 9,482 | 145.9 |
+| `navier-stokes-euler` | 1,560 | accepted | [34.434](results/navier-stokes-euler.json) | 5.7 | 2,992 | 34.6 |
+| `mathlib` | 6,745 | accepted | [134.829](results/mathlib.json) | 22.5 | 9,482 | 145.9 |
 
 "Accepted" is the right answer for all of them. The instructions were counted on these sources, built with rustc
 1.100.0 and the profile; each number leads to its raw count.
 The sources are those of this copy: git's number of `src` is
-`e2927d6fa2d6d2c6a9dd4da9cb832cfca9e186f4`.
-Memory and wall time come from runs without the counter on the same machine code, on a shared machine that did other work at
-the same time ([`results/corpora.tsv`](results/corpora.tsv)).
+`3708c0becb166b800d03cc534980a4110e168ec4`.
+Memory and wall time come from runs without the counter on the program before its last repair, on a
+shared machine that did other work at the same time ([`results/corpora.tsv`](results/corpora.tsv)).
 
-What the profile is worth, and what the arena's compiler (rustc 1.99.1) makes of the program, before the source was formatted (the same machine code, see [below](#why-to-believe-an-answer)), in billions of instructions:
+What the profile is worth, and what the arena's compiler (rustc 1.99.1) makes of the program, before the last repair of the program, in billions of instructions:
 
 | Export | rustc 1.100.0, with the profile | rustc 1.100.0, without | rustc 1.99.1, with the profile |
 | --- | ---: | ---: | ---: |
@@ -97,8 +97,10 @@ with exit code 2.
 
 We know of no file that this version accepts and should not. That is a report about a search, not a proof:
 
-- **Conditions.** There are 102 such conditions, written down one by one, for what each shortcut needs to be right. It found none broken: a review
-  checked each against the source and names the test that fails when one is broken.
+- **Conditions.** There are 105 such conditions, written down one by one, for what each shortcut needs to be right. A review
+  checked each against the source and names the test that fails when one is broken. It missed two
+  places where a limit of the program led to a reject: a power with an exponent above 2^24 was left uncomputed and then called different, so a right file of the arena (`nat-pow-base-zero-one`) was
+  rejected; and two numbers of a line had to fit 32 bits. Both are repaired, and every limit was looked at again, by reading and by comparison with Lean's kernel.
 - **All of `mathlib` audited.** A second build (`--cfg audit`, see `src/judge.rs`) asks plain rules without
   shortcuts about every "equal" of a shortcut: in 66,113,619 questions, some of them made up by the audit itself, the plain rules contradicted no answer.
   On 749 questions of the file, and on 32,582 of those made up, they reached no answer within their limit; they also
@@ -114,7 +116,8 @@ We know of no file that this version accepts and should not. That is a report ab
   that they are full all the time.
 - **Right files** beyond the arena's: `Init` of Lean 4.34.1, and `Lean` and Lake of Lean 4.38.0-rc1 are accepted.
 
-The checks were made before the source was formatted; since then only its layout changed, and the machine code of the program and of its test builds was compared line by line, and it is the same.
+The checks above were made with an earlier state of the program. Since then the layout of the source changed (the machine code was compared line by line, and it is the same), and then that repair was made. After it the
+small files, 1,500 damaged exports, the exports of the table and the audits of `init` and `cslib` were run again (`cslib` before the part on the two numbers of a line); the audit of `mathlib` was not.
 
 ## Limits
 
