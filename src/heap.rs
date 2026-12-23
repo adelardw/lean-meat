@@ -441,8 +441,8 @@ impl Exprs {
     /// `bytes`: size of the export, for the size of the file's table.
     pub fn new(bytes: usize) -> Exprs {
         map_fixed(BASE, HEAP_END - BASE);
-        // a line of an export has 40 bytes or more; at most 2/3 of the slots are used, else the table grows
-        let slots = (bytes / 40).next_power_of_two().clamp(1 << 16, 1 << 30);
+        // Reserve twice the estimated node count for shorter linear probes. Keep the 2/3 growth rule.
+        let slots = (bytes / 20).next_power_of_two().clamp(1 << 16, 1 << 30);
         Exprs {
             nfile: id_of(1),
             neng: E0,

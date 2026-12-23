@@ -323,7 +323,14 @@ impl Kernel {
         if !ROOT && w().pairs >= PAIRS {
             return broken("limit");
         }
-        let ((x, k), (y, l)) = (look2(x, over(kl), t), look2(y, kl as u32, t));
+        // In the regular walk, Kernel::one has already followed both BVAR chains.
+        // Audit also calls walk_eq directly on arbitrary pairs.
+        let ((x, k), (y, l)) = if ROOT && !cfg!(any(audit, flow_audit)) {
+            debug_assert!(nd(x as u32).tag != BVAR && nd(y as u32).tag != BVAR);
+            ((x, over(kl)), (y, kl as u32))
+        } else {
+            (look2(x, over(kl), t), look2(y, kl as u32, t))
+        };
         let s = self.pair::<true>(BASE, x as u32, over(x), y as u32, over(y), (k as u64) << 32 | l as u64, t, sp!());
         if s.is_null() {
             return false;

@@ -1,0 +1,12 @@
+version: "0.1.0"
+language: rust
+description: |
+  **lean-meat** is a single-threaded fork of [bee-lean](https://github.com/ma4ypic4y/bee-lean).
+  It trades memory for shorter probe chains and caches equality questions
+  using a length-aware hash with exact key comparison. It reuses decoded
+  operands across collisions and avoids a second root variable lookup.
+  Requires Linux x86-64-v3 with ADX.
+dir: lean-meat
+build: bash build.sh
+run: exec ./run "$IN"
+threads: 1

@@ -1240,20 +1240,36 @@ const NONE: u64 = u64::MAX;
 fn two(a: u32, b: u32) -> u64 {
     a as u64 | (b as u64) << 32
 }
-const PLACES: usize = if cfg!(tiny) { 2 } else { 1 << 17 };
+const PLACES: usize = if cfg!(tiny) { 2 } else { 1 << 20 };
 /// Questions of this run that were answered with yes; all zero: none (a question has a length). An entry is compared
 /// whole.
 static mut ASKED: [Key; PLACES] = [[0; WORDS]; PLACES];
 #[inline(always)]
 fn place(key: &Key) -> &'static mut Key {
-    let mut h = 0u64;
-    for &w in key {
-        h = unsafe { std::arch::x86_64::_mm_crc32_u64(h, w) }
+    // Hash only occupied groups. The length in key[2] is part of the key.
+    // The full 128-byte equality check below remains mandatory on a hit.
+    use std::arch::x86_64::_mm_crc32_u64;
+    let mut h = 0;
+    for &w in &key[..4] {
+        h = unsafe { _mm_crc32_u64(h, w) };
+    }
+    if key[2] >> 32 > 4 {
+        for &w in &key[4..8] {
+            h = unsafe { _mm_crc32_u64(h, w) };
+        }
+    }
+    if key[2] >> 32 > 8 {
+        for &w in &key[8..] {
+            h = unsafe { _mm_crc32_u64(h, w) };
+        }
     }
     unsafe { &mut *std::ptr::addr_of_mut!(ASKED[h as usize & (PLACES - 1)]) }
 }
 #[inline(always)]
 fn alike(a: &Key, b: &Key) -> bool {
+    if a[0] != b[0] {
+        return false;
+    }
     let mut d = 0;
     for i in 0..WORDS {
         d |= a[i] ^ b[i]
