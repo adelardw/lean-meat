@@ -19,10 +19,16 @@ bash tests/run.sh
 
 The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187#limits).
 
-## Changes
+## New local changes
+
+* The literal table stores one digest per immutable big natural. Keys compare every limb when digests coincide. OR and XOR operate on four limbs at a time with a scalar tail.
+* Substitution and free variable abstraction return trivial answers before entering recursive functions. The wide-variable search stops when the minimum possible index has been found.
+* The engine borrows stack keys for lookups in its growing fallback table. Only insertion requires an owned key.
+
+## Earlier changes
 
 * Nested inductives now check the parameter prefix of a direct recursive argument even when the enclosing container has no field of that parameter type. This aligns the verdict on nested-nonuniform-param with Lean. Other shapes of nested argument still rely on the inherited checks.
-* The bundled compiler profile was collected on the Lake export from Lean 4.36.0 using Rust 1.99.1. See arena/train.sh for the procedure. The build reuses the upstream symbol naming convention for profile matching. The profile targets throughput on libraries. Some arithmetic workloads execute more instructions.
+* The bundled compiler profile was collected on the Lake export from Lean 4.36.0 using Rust 1.99.1. See arena/train.sh for the procedure. The build reuses the upstream symbol naming convention for profile matching. The profile targets throughput on libraries. The profile predates the last two optimization commits. See BENCHMARKS.md for exact coverage.
 
 * The fast reader keeps operands in an existing SIMD register while resolving a collision and postpones the second set load until needed.
 * The file table starts with twice as many slots within the original size bounds. Growth still starts at two-thirds occupancy. This trades memory for fewer probes.
