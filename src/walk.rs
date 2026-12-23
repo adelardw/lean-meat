@@ -563,7 +563,7 @@ impl Kernel {
     fn app(&mut self, n: u32) -> W<()> {
         self.stack()?;
         tick(2);
-        let mut open = [0u32; RUN];
+        let mut open = [std::mem::MaybeUninit::<u32>::uninit(); RUN];
         let (mut k, mut m) = (0, n);
         let top = self.top();
         loop {
@@ -577,7 +577,7 @@ impl Kernel {
                 let x = self.audit_var(r, x);
                 x.tag != BVAR || !self.pair_var(r, x.a)
             } {
-                open[k & (RUN - 1)] = m;
+                open[k & (RUN - 1)].write(m);
                 k += 1;
             }
             let f = r.a;
@@ -598,7 +598,9 @@ impl Kernel {
             m = f;
         }
         if k != 0 {
-            self.arguments(n, &open[..k])
+            // Every increment of k follows a write at that index. We stop
+            // before a further iteration once k reaches RUN.
+            self.arguments(n, unsafe { open[..k].assume_init_ref() })
         } else {
             Ok(())
         }
@@ -1267,22 +1269,31 @@ struct AlignedKeys([Key; PLACES]);
 static mut ASKED: AlignedKeys = AlignedKeys([[0; WORDS]; PLACES]);
 #[inline(always)]
 fn place(key: &Key) -> &'static mut Key {
-    // Two independent CRC chains. The tail is zero-padded for short keys.
-    // Hash collisions always require a full key comparison.
+    // Hash only occupied groups. The length in key[2] is part of the key.
+    // Every occupied word must match, including the length and era.
     use std::arch::x86_64::_mm_crc32_u64;
-    let (mut h, mut tail) = (0, 0);
-    for i in 0..4 {
-        h = unsafe { _mm_crc32_u64(h, key[i]) };
-        tail = unsafe { _mm_crc32_u64(tail, key[i + 4]) };
+    let mut h = 0;
+    for &w in &key[..4] {
+        h = unsafe { _mm_crc32_u64(h, w) };
     }
-    let h = h ^ tail.rotate_left(11);
+    if key[2] >> 32 > 4 {
+        for &w in &key[4..8] {
+            h = unsafe { _mm_crc32_u64(h, w) };
+        }
+    }
     unsafe { &mut *std::ptr::addr_of_mut!(ASKED.0[h as usize & (PLACES - 1)]) }
 }
 #[inline(always)]
 fn alike(a: &Key, b: &Key) -> bool {
-    // Both halves belong to one cache line in ASKED. Include the length,
-    // era and all zero padding, even on a short key.
-    (a[..4] == b[..4]) & (a[4..] == b[4..])
+    // The first four words include the length. Both keys are zero-padded,
+    // so once this group matches a short question has no remaining payload.
+    if a[..4] != b[..4] {
+        return false;
+    }
+    if a[2] >> 32 <= 4 {
+        return true;
+    }
+    a[4..] == b[4..]
 }
 
 #[cfg(test)]
