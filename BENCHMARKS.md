@@ -1,3 +1,26 @@
+# lean-meat 0.1.4 candidate
+
+The build at 0f198cb uses Rust 1.99.1 and the same profile and flags as 0.1.3 (afe884d). The profile matched 479 of 534 functions with 34 mismatches. Measurements used the QEMU guest counter described below.
+
+## Mathlib
+
+Two sequential pairs in opposite order on the same host. Elapsed time includes emulation. The difference in guest instruction counts is much smaller than the variation in wall time. Native speed and memory remain unverified.
+
+| Run | Build | Guest instructions | QEMU seconds | Peak RSS (KiB) |
+|---:|---|---:|---:|---:|
+| 1 | 0.1.3 | 132,261,673,446 | 668.53 | 11,428,588 |
+| 2 | 0.1.4 | 132,148,578,916 | 620.24 | 10,954,904 |
+| 3 | 0.1.4 | 132,148,589,120 | 557.91 | 10,955,464 |
+| 4 | 0.1.3 | 132,261,680,530 | 652.38 | 11,428,004 |
+
+Mean guest instructions fell 0.086%, mean peak RSS fell 462 MiB (4.14%) and mean elapsed time fell 10.81%. Two pairs do not establish the size of a native speedup.
+
+## Coverage and tradeoffs
+
+The 505 inputs matched the recorded Arena hashes. All exit codes matched the previous build with 228 expected rejections, 265 expected acceptances, 12 permitted answers and zero declines. All 39 unit tests and 16 deep binder cases passed. The valid deep prefix passed and the damaged Init control was rejected. All 1,199 additional comparisons matched. The template and plain readers produced identical dumps for init-prelude, the deep prefix and bugs/bvar-index-overflow.
+
+The full suite used 296,981,945,377 guest instructions against 297,283,633,229 for 0.1.3 (−0.1015%). The 54 perf cases used 25,060,590,696 against 25,128,888,614 (−0.272%). There were 85 individual increases, including Std (+0.121%), Init (+0.070%), con-leche (+0.041%), CSLib (+0.038%) and Cedar (+0.025%). The intermediate build 310910c used fewer instructions on Mathlib (132,110,790,831) but peaked at 11,396,860 KiB. The selected candidate saves substantially more memory.
+
 # lean-meat 0.1.3
 
 Local comparison with 0.1.2 (a29bebc) using the same Rust 1.99.1, x86-64-v3 with ADX, Lake profile and QEMU counter described below. The profile matched 482 of 531 functions with 28 mismatches. A refreshed profile reduced Mathlib instruction count slightly further but raised the total for the 54 perf inputs by 4.19% relative to 0.1.2.
