@@ -1256,7 +1256,7 @@ static mut ASKED: [Key; PLACES] = [[0; WORDS]; PLACES];
 #[inline(always)]
 fn place(key: &Key) -> &'static mut Key {
     // Hash only occupied groups. The length in key[2] is part of the key.
-    // The full 128-byte equality check below remains mandatory on a hit.
+    // Every occupied word must match, including the length and era.
     use std::arch::x86_64::_mm_crc32_u64;
     let mut h = 0;
     for &w in &key[..4] {
@@ -1276,12 +1276,35 @@ fn place(key: &Key) -> &'static mut Key {
 }
 #[inline(always)]
 fn alike(a: &Key, b: &Key) -> bool {
-    if a[0] != b[0] {
+    // The first four words include the length. Both keys are zero-padded,
+    // so once this group matches a short question has no remaining payload.
+    if a[..4] != b[..4] {
         return false;
     }
-    let mut d = 0;
-    for i in 0..WORDS {
-        d |= a[i] ^ b[i]
+    if a[2] >> 32 <= 4 {
+        return true;
     }
-    d == 0
+    a[4..] == b[4..]
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{alike, Key, HEAD, WORDS};
+
+    #[test]
+    fn exact_even_on_bucket_collision() {
+        for len in HEAD..=WORDS {
+            let mut a: Key = [0; WORDS];
+            a[2] = (len as u64) << 32;
+            assert!(alike(&a, &a));
+            for i in 0..len {
+                let mut b = a;
+                b[i] ^= 1;
+                assert!(!alike(&a, &b));
+            }
+            let mut b = a;
+            b[2] = (if len == HEAD { HEAD + 1 } else { len - 1 } as u64) << 32;
+            assert!(!alike(&a, &b));
+        }
+    }
 }
