@@ -1,3 +1,18 @@
+# lean-meat 0.1.3
+
+Local comparison with 0.1.2 (a29bebc) using the same Rust 1.99.1, x86-64-v3 with ADX, Lake profile and QEMU counter described below. The profile matched 482 of 531 functions with 28 mismatches. A refreshed profile reduced Mathlib instruction count slightly further but raised the total for the 54 perf inputs by 4.19% relative to 0.1.2.
+
+| Metric | 0.1.2 | 0.1.3 | Change |
+|---|---:|---:|---:|
+| Mathlib guest instructions | 132,471,325,817 | 132,261,695,206 | −0.158% |
+| Mathlib peak RSS under QEMU (KiB) | 11,484,248 | 11,394,236 | −0.784% |
+| 54 perf inputs, guest instructions | 25,247,032,062 | 25,128,888,614 | −0.468% |
+| All 505 inputs, guest instructions | 297,009,146,605 | 297,283,633,229 | +0.092% |
+
+One Mathlib run per build. Emulated peak memory and overlapping timings cannot establish native memory savings or wall-clock speed. Individual instruction counts increased on navier-stokes-euler (+1.50%) and con-leche (+0.12%). The previous decline on bugs/bvar-index-overflow cost 9,755,999 instructions. Checking it to rejection takes 297,626,322. Across the other 504 inputs the total fell by 13,383,699 instructions.
+
+All 505 inputs matched the snapshot hashes below. There were 228 correct rejections, 265 correct acceptances, 12 permitted answers and zero declines. All 39 unit tests and 16 deep binder cases passed. The valid prefix of the deep export passed and the damaged Init control was rejected.
+
 # lean-meat 0.1.2
 
 The 0.1.2 build at 80355c1 uses the same Rust 1.99.1 toolchain, Lake profile and QEMU guest instruction counter as the 0.1.1 measurements below. The profile matched 507 of 528 functions, with 10 mismatches. One local Mathlib run used 132,471,325,817 guest instructions, down 0.27% from 0.1.1 and 2.33% from bee-lean. Peak RSS under emulation was 11,484,248 KiB. Native speed was not measured.
