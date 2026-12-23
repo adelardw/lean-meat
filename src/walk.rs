@@ -1269,17 +1269,13 @@ struct AlignedKeys([Key; PLACES]);
 static mut ASKED: AlignedKeys = AlignedKeys([[0; WORDS]; PLACES]);
 #[inline(always)]
 fn place(key: &Key) -> &'static mut Key {
-    // Hash only occupied groups. The length in key[2] is part of the key.
     // Every occupied word must match, including the length and era.
     use std::arch::x86_64::_mm_crc32_u64;
+    // Fold the padded halves before hashing. Even if two different
+    // questions select the same bucket, alike checks every occupied word.
     let mut h = 0;
-    for &w in &key[..4] {
-        h = unsafe { _mm_crc32_u64(h, w) };
-    }
-    if key[2] >> 32 > 4 {
-        for &w in &key[4..8] {
-            h = unsafe { _mm_crc32_u64(h, w) };
-        }
+    for i in 0..4 {
+        h = unsafe { _mm_crc32_u64(h, key[i] ^ key[i + 4]) };
     }
     unsafe { &mut *std::ptr::addr_of_mut!(ASKED.0[h as usize & (PLACES - 1)]) }
 }

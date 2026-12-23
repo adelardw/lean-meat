@@ -68,7 +68,7 @@ const STACK_BYTES: usize = 1 << 30;
 const STACK_ALL: usize = STACK_BYTES + (1 << 31) + (1 << 20);
 const MASKS: usize = 8192;
 const SIDE: usize = MASKS + 512;
-const LMB: u32 = bits(if cfg!(oneplace) { 0 } else { 19 }, 4);
+const LMB: u32 = bits(if cfg!(oneplace) { 0 } else { 20 }, 4);
 /// Misses of one check that go by without a table that grows; a check of `mathlib` has far fewer.
 const LEFT: i64 = if cfg!(any(tiny, oneplace)) { 8 } else { 1 << 22 };
 const LOST_MAX: usize = 1 << 24;
