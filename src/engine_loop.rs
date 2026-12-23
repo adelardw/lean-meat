@@ -877,12 +877,12 @@ std::arch::global_asm!(r"
     # ---- the arguments, last pushed first: rbp applied to them
     .p2align 4
 .Largs\@:
-    mov ebx, [r10 - 4]
+    # Read directly into the join register. Only the recursive path needs rbx.
+    mov eax, [r10 - 4]
     sub r10, 4
-    mov ecx, [r8 + rbx*8 + {o_range}]
-    mov eax, ebx
+    mov ecx, [r8 + rax*8 + {o_range}]
     LKE_ISTAYS \ls .Ljoin\@
-    cmp byte ptr [r8 + rbx*8 + {o_tag}], {bvar}
+    cmp byte ptr [r8 + rax*8 + {o_tag}], {bvar}
     jne .Lnotvar\@
     movzx ecx, cx
     sub ecx, r13d
@@ -923,8 +923,9 @@ std::arch::global_asm!(r"
 5:  inc esi
     jmp 4b
 .Lnotvar\@:
-    cmp ebx, {sent}
+    cmp eax, {sent}
     je .Lret\@
+    mov ebx, eax
 .if \ls
     cmp byte ptr [r8 + rbx*8 + {o_tag}], {const_}
     ja 6f
