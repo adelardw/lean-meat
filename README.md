@@ -19,7 +19,13 @@ bash tests/run.sh
 
 The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187#limits).
 
-## 0.1.4 candidate
+## 0.1.5
+
+* Combine the level-parameter flag and binder range in the instantiation loop.
+* Store each instantiation cache entry in 44 bytes while keeping the following tables aligned.
+* Reuse the two original child registers for short comparison programs that preserve them.
+
+## 0.1.4
 
 * Read Pi bodies from the node records in both readers. This removes a separate table indexed by file node.
 * Store instantiation results in 48-byte slots, preserve the original hash across file misses and load arguments directly into the join register.
