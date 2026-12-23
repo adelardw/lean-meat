@@ -347,6 +347,7 @@ impl Kernel {
         two(n, if i == NONE32 { CLOSED } else { self.cl.chain.var(i) })
     }
     /// The lowest loose variable of n from d on, NONE32: it has none.
+    #[inline(always)]
     fn low(&self, n: u32, d: u32) -> u32 {
         let r = nd(n);
         if r.range as u32 <= d {
@@ -360,6 +361,12 @@ impl Kernel {
         if r.tag == BVAR {
             return if r.a >= d { r.a } else { NONE32 };
         }
+        self.low_wide(n, d)
+    }
+    // Only wide composite expressions need the recursive frame and memo table.
+    #[inline(never)]
+    fn low_wide(&self, n: u32, d: u32) -> u32 {
+        let r = nd(n);
         if crate::engine::sp_now() < unsafe { SP_MIN } {
             limit("too deep")
         }
@@ -371,10 +378,12 @@ impl Kernel {
             NONE32 => NONE32,
             i => i - 1,
         };
+        // No child can supply an eligible index below d.
+        let min_next = |i: u32, next: &dyn Fn() -> u32| if i == d { d } else { i.min(next()) };
         let i = match r.tag {
-            APP => self.low(r.a, d).min(self.low(r.b, d)),
-            LAM | PI => self.low(r.a, d).min(under(r.b)),
-            LET => self.low(r.a, d).min(self.low(r.b, d)).min(under(r.c)),
+            APP => min_next(self.low(r.a, d), &|| self.low(r.b, d)),
+            LAM | PI => min_next(self.low(r.a, d), &|| under(r.b)),
+            LET => min_next(min_next(self.low(r.a, d), &|| self.low(r.b, d)), &|| under(r.c)),
             PROJ => self.low(r.c, d),
             _ => limit("a node with variables of a kind that has none"),
         };
