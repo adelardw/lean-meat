@@ -312,13 +312,10 @@ impl Kernel {
                 Some(s) if s < a.bits() => a.shr(s),
                 _ => Nat::from_u64(0),
             },
-            Op::Pow => {
-                let Some(exp) = b.to_u64() else { return Ok(None) };
-                if exp > (1u64 << 24) {
-                    return Ok(None);
-                }
-                a.pow(exp as u32)
-            }
+            Op::Pow => match a.kernel_pow(&b) {
+                Some(value) => value,
+                None => return Ok(None),
+            },
             Op::Succ | Op::Beq | Op::Ble | Op::BytesSize | Op::BytesGet => unreachable!(),
         };
         Ok(Some(Rc::new(r)))

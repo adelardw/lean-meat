@@ -17,7 +17,7 @@ const M_FULL: u8 = 1;
 /// remembered. (tiny: all of them, for the small tests)
 const READ_ON: u8 = if cfg!(tiny) { 0 } else { 24 };
 const M_STEP: u8 = 2;
-/// The answer of a power or shift over 2^24: by the kernel's rule it neither reduces nor unfolds.
+/// Native reduction is unavailable for this power or shift.
 pub const STUCK: u32 = 0;
 const BIG_SHIFT: u64 = 1 << 24;
 
@@ -1098,9 +1098,9 @@ impl Kernel {
                 Some(s) if s < a.bits() => a.shr(s),
                 _ => Nat::from_u64(0),
             },
-            O_POW => match b.to_u64() {
-                Some(s) if s <= BIG_SHIFT => a.pow(s as u32),
-                _ => return Some(STUCK),
+            O_POW => match a.kernel_pow(&b) {
+                Some(value) => value,
+                None => return Some(STUCK),
             },
             _ => return None,
         };
