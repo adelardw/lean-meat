@@ -663,15 +663,20 @@ std::arch::global_asm!(r"
     movabs rax, \code << 32
     LKE_IDONE
 .endm
-# jumps when the node with word ecx (range, tag, flags) stays as it is
-.macro LKE_ISTAYS ls to
+# Depth never exceeds DMAX + 1. In the levels loop F_LP
+# therefore sorts above every depth. BVAR never carries F_LP,
+# so ecx also holds its exact range after a failed comparison.
+.macro LKE_RANGE node ls
 .if \ls
-    test ecx, {f_lp} << 24
-    jnz 9f
+    mov ecx, [r8 + \node*8 + {o_range}]
+    and ecx, 65535 | ({f_lp} << 24)
+.else
+    movzx ecx, word ptr [r8 + \node*8 + {o_range}]
 .endif
-    cmp cx, r13w
+.endm
+.macro LKE_ISTAYS ls to
+    cmp ecx, r13d
     jbe \to
-9:
 .endm
 # the value of the constant or sort rbx under the level substitution into eax, or to the label
 .macro LKE_ILEAF miss
@@ -810,14 +815,10 @@ std::arch::global_asm!(r"
     add r10, 4
     mov [r10], eax
     mov ebx, [r8 + rbx*8 + 8]
-    mov ecx, [r8 + rbx*8 + {o_range}]
+    LKE_RANGE rbx, \ls
     cmp byte ptr [r8 + rbx*8 + {o_tag}], {app}
     jne .Lhead\@
-.if \ls
-    test ecx, {f_lp} << 24
-    jnz .Ldown\@
-.endif
-    cmp cx, r13w
+    cmp ecx, r13d
     ja .Ldown\@
     # a prefix that stays; at depth 0 with a lambda at its head: down to the lambda
     add r10, 4
@@ -841,7 +842,6 @@ std::arch::global_asm!(r"
     LKE_ISTAYS \ls .Lheadstays\@
     cmp byte ptr [r8 + rbx*8 + {o_tag}], {bvar}
     jne .Lheadopen\@
-    movzx ecx, cx
     sub ecx, r13d
     neg rcx
     mov ebp, [r9 + rcx * 4 + 4]
@@ -880,11 +880,10 @@ std::arch::global_asm!(r"
     # Read directly into the join register. Only the recursive path needs rbx.
     mov eax, [r10 - 4]
     sub r10, 4
-    mov ecx, [r8 + rax*8 + {o_range}]
+    LKE_RANGE rax, \ls
     LKE_ISTAYS \ls .Ljoin\@
     cmp byte ptr [r8 + rax*8 + {o_tag}], {bvar}
     jne .Lnotvar\@
-    movzx ecx, cx
     sub ecx, r13d
     neg rcx
     mov eax, [r9 + rcx * 4 + 4]
@@ -1080,12 +1079,11 @@ std::arch::global_asm!(r"
     mov ebx, [r8 + rbx*8 + 8]
     # the value of rbx, whatever it is, as an answer
 .Lsub\@:
-    mov ecx, [r8 + rbx*8 + {o_range}]
+    LKE_RANGE rbx, \ls
     mov ebp, ebx
     LKE_ISTAYS \ls .Lret\@
     cmp byte ptr [r8 + rbx*8 + {o_tag}], {bvar}
     jne .Le1\@
-    movzx ecx, cx
     sub ecx, r13d
     neg rcx
     mov ebp, [r9 + rcx * 4 + 4]
