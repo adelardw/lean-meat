@@ -1246,7 +1246,9 @@ impl Kernel {
 /// A question: two nodes with a word each, what kinds the two words are and the length; then slots, a node and a cell
 /// in each word; zeros.
 const HEAD: usize = 3;
-const WORDS: usize = 16;
+// Keep an entire key in one 64-byte cache line. Longer questions
+// take the uncached path in equal_slow. No payload is truncated.
+const WORDS: usize = 8;
 type Key = [u64; WORDS];
 /// No variable, no node.
 const NONE32: u32 = u32::MAX;
@@ -1271,11 +1273,6 @@ fn place(key: &Key) -> &'static mut Key {
     }
     if key[2] >> 32 > 4 {
         for &w in &key[4..8] {
-            h = unsafe { _mm_crc32_u64(h, w) };
-        }
-    }
-    if key[2] >> 32 > 8 {
-        for &w in &key[8..] {
             h = unsafe { _mm_crc32_u64(h, w) };
         }
     }
