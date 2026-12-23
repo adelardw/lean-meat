@@ -19,6 +19,14 @@ bash tests/run.sh
 
 The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187#limits).
 
+## 0.1.3
+
+* Keep the compact expression layout. When a 16-bit span saturates, recover the full de Bruijn range before subtracting a binder or materializing an environment. The context can now hold up to 98,303 entries. Additional resource limits still apply, including the 16-bit serial for engine cells.
+* Stop comparing long chains of dependent contexts after 32 steps and recheck the term on a miss.
+* Store up to eight words per equality key. Larger questions go to the ordinary checker without caching. Each cached answer still requires an exact match.
+
+Run `python3 tests/deep_binders.py ./run` after building to exercise correct and incorrect types, adjacent binders and loose variables at depths 65,534 through 65,537.
+
 ## 0.1.2
 
 * Both evaluators handle zero and one raised to every positive exponent through 2³² − 1. Zero raised to zero remains one. Larger bases retain the previous resource budget.

@@ -1,4 +1,4 @@
-version: "0.1.2"
+version: "0.1.3"
 language: rust
 description: |
   **lean-meat** is a single-threaded fork of [bee-lean](https://github.com/ma4ypic4y/bee-lean).
