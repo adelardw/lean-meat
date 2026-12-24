@@ -189,10 +189,10 @@ pub const SEEN_AT: usize = behind(ATAB_AT + TAB_BYTES, FAR);
 /// Here the next module's tables begin.
 pub const HEAP_END: usize = behind(SEEN_AT + by_id::<u32>(1 << 32), FAR);
 const ETAB_BITS: u32 = 29; // slots of the engine's table at its largest: E_MAX nodes fill half of it
-/// Its first size, and the size it goes to when that is half full: big enough for E_KEEP nodes, so that a node is
-/// entered twice at most.
+/// Initial and large-file capacities. Keep room for an entire cache epoch
+/// at half load. An individual declaration may still grow the table.
 const ETAB_MIN: usize = if cfg!(tiny) { 1 << 10 } else { 1 << 23 };
-const ETAB_BIG: usize = if cfg!(tiny) { 1 << 12 } else { 1 << 26 };
+const ETAB_BIG: usize = if cfg!(tiny) { 1 << 12 } else { 1 << 24 };
 /// The same for the table of all other nodes, which are fewer: one in eight on `mathlib`.
 const OTAB_MIN: usize = if cfg!(tiny) { 1 << 8 } else { 1 << 22 };
 /// The last number of a counter that tells one use of a table from the next (`round` in walk_eq.rs, `check` in engine.rs, `gen`
@@ -207,7 +207,8 @@ const ERAS: u32 = if cfg!(tiny) { 20_000 } else { u32::MAX };
 /// So many searches in one run (`Search`); more is exit 2.
 const SEARCHES: u32 = if cfg!(tiny) { 20_000 } else { u32::MAX };
 /// The engine's nodes are dropped at the next declaration when there are more than this (memory: about 60 bytes each).
-pub const E_KEEP: u32 = if cfg!(tiny) { 0 } else { 33_000_000 };
+pub const E_KEEP: u32 = if cfg!(tiny) { 0 } else { 8_000_000 };
+const _: () = assert!((E_KEEP as usize) < ETAB_BIG / 2);
 /// More nodes of the engine: exit 2. Every node is then below `IDS`, and what packs an id with other bits leaves it
 /// room for that (rule 13).
 pub const E_MAX: u32 = 1 << 28;
