@@ -1,3 +1,9 @@
+# lean-meat 0.2.0
+
+This release is based on [bee-lean 1.1.0](https://github.com/ma4ypic4y/bee-lean/tree/7dba70b9e5f576faa9e959287d774d55a9bbafd8). It adds exact range recovery for deep binders, bounds context comparisons and reduces peak memory by reclaiming temporary nodes earlier and reading Pi bodies directly from nodes.
+
+Build with `bash build.sh` and run `./run FILE`. See [local measurements](results/compact-tables-qemu.csv) comparing the binder fix with the memory changes. Upstream documentation and historical numbers follow.
+
 <p align="center"><img src="assets/bee-lean.svg" alt="bee-lean" width="232"></p>
 
 # bee-lean
