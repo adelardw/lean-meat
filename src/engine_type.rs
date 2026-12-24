@@ -36,7 +36,7 @@ impl Kernel {
     fn e_env_plus(&mut self, e: u32, n: u32, ex: u32, k: usize, m: usize) -> u32 {
         let o = *env(e);
         let (ne, off) = self.e_env(o.len + k as u32, o.ls);
-        unsafe { std::ptr::copy_nonoverlapping(SLOTS.add(o.off as usize), SLOTS.add(off as usize), o.len as usize) }
+        copy_slots(o.off, off, o.len);
         let mut x = n;
         for i in (0..k as u32).rev() {
             let r = nd(x);
@@ -157,9 +157,7 @@ impl Kernel {
             LET => {
                 let o = *env(x.e);
                 let (ne, off) = self.e_env(o.len + 1, o.ls);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(SLOTS.add(o.off as usize), SLOTS.add(off as usize), o.len as usize)
-                }
+                copy_slots(o.off, off, o.len);
                 *slot(off + o.len) = [r.b, x.e];
                 self.e_type_clo(Cl { n: r.c, e: ne, k: 0 })
             }
@@ -355,6 +353,15 @@ impl Kernel {
         }
         r.a
     }
+    /// Test builds: the bit S_NOPROP says what the constant's own sort says, and n shows no more arguments than its type.
+    #[cfg(any(audit, shadow, tiny))]
+    #[inline(never)]
+    pub(crate) fn judge_noprop(&mut self, name: u32, n: u32) {
+        let i = self.tele(name);
+        if i.kind == K_NONE || i.psort == PSORT_NONE || nargs(n) > i.arity as usize || self.e_zk(i.psort) != 2 {
+            limit("AUDIT: a constant is marked as no proof and may be one")
+        }
+    }
     /// Is this term a proof: is its type a proposition for every assignment of the levels? "No" when it is not known.
     pub(crate) fn e_is_proof(&mut self, n: u32) -> bool {
         let mut x = n;
@@ -362,12 +369,17 @@ impl Kernel {
             x = nd(x).b
         }
         let r = nd(x);
-        match r.tag {
-            SORT | PI | NAT | STR | BYTES => return false,
-            _ => {}
-        }
         let h = nd(r.head);
         if h.tag == CONST {
+            // a node whose head is a CONST is an application or the constant itself, so the tag test below cannot fire
+            let i = inf(h.a);
+            // S_NOPROP: `psort` is never zero, and `arity < NARGS_MAX` when the bit is set, so the raw `nargs` byte is
+            // exact (NARGS_MAX > arity: a spine that is full is too long)
+            if i.seen & S_NOPROP != 0 && r.nargs as u16 <= i.arity {
+                #[cfg(any(audit, shadow, tiny))]
+                self.judge_noprop(h.a, x);
+                return false;
+            }
             let i = self.tele(h.a);
             // the record of a constant that is not there is all zero, and level 0 is Prop
             if i.kind == K_NONE {
@@ -377,13 +389,23 @@ impl Kernel {
             if i.psort != PSORT_NONE && nargs(x) <= i.arity as usize {
                 return match self.e_zk(i.psort) {
                     1 => true,
-                    2 => false,
+                    2 => {
+                        if i.arity < NARGS_MAX as u16 {
+                            inf_mut(h.a).seen |= S_NOPROP
+                        }
+                        false
+                    }
                     _ => {
                         let ls = self.e_const_sub(r.head, i, 0);
                         let l = self.lv.sub_level(i.psort, ls);
                         self.e_zk(l) == 1
                     }
                 };
+            }
+        } else {
+            match r.tag {
+                SORT | PI | NAT | STR | BYTES => return false,
+                _ => {}
             }
         }
         if x != n {

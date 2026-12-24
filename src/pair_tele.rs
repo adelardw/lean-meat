@@ -24,7 +24,7 @@ impl Kernel {
     #[inline(always)]
     pub fn tele(&mut self, name: NameId) -> &'static Info {
         let i = inf(name);
-        if i.seen & S_TELE == 0 {
+        if i.seen & (S_TELE | S_TELE_REC) == 0 {
             self.tele_make(name)
         }
         i
@@ -34,25 +34,28 @@ impl Kernel {
         if inf(name).kind == K_NONE {
             return;
         }
-        let mut doms: Vec<u32> = Vec::with_capacity(16);
-        let (mut t, mut mask, mut pis, mut fuel) = (inf(name).ty, 0u64, 0u32, FUEL);
+        let (mut t, mut mask, mut pis, mut n) = (inf(name).ty, 0u64, 0u32, 0usize);
+        let mut fuel = FUEL;
         while nd(t).tag == PI {
             let r = nd(t);
-            if doms.len() < BITS {
-                if self.sort_under(r.a, &mut doms, &mut fuel) == Some(0) {
-                    mask |= 1 << doms.len()
+            if n < BITS {
+                if self.sort_under(r.a, n, &mut fuel) == 0 {
+                    mask |= 1 << n
                 }
-                doms.push(r.a);
+                unsafe { set_dom(n, r.a) }
+                n += 1
             }
             pis += 1;
             t = r.b;
         }
-        let end = if pis as usize <= BITS { self.sort_under(t, &mut doms, &mut fuel) } else { None };
+        let end = if pis as usize <= BITS { self.sort_under(t, n, &mut fuel) } else { PSORT_NONE };
         let i = inf_mut(name);
         i.arity = pis.min(ARITY_MAX) as u16;
         i.pmask = mask;
-        i.psort = end.unwrap_or(PSORT_NONE);
-        i.seen |= S_TELE;
+        i.psort = end;
+        // what Lean's kernel reduces before it looks at the arguments: the machine code (engine_same.rs) leaves them to the
+        // plain way, which has the limit of `B_REC` for them
+        i.seen |= if matches!(i.kind, K_REC | K_LIFT | K_QIND) { S_TELE_REC } else { S_TELE };
         // made once, at the first use, and that is not in the same declaration in every run: shared out by the constant
         #[cfg(audit)]
         if self.en.part.1 <= 1 || self.audit_mine(name as u64) {
@@ -95,30 +98,22 @@ impl Kernel {
             eprintln!("tele {} proofs {have} missed {miss} sort {}", self.nm.show(name), i.psort != PSORT_NONE)
         }
     }
-    /// The level l such that the type of t is `Sort l`, when it can be read off; t is well typed below binders of the
-    /// types `doms` (the last one is variable 0). A level that is zero for every assignment is given as 0. `doms` is
-    /// left as it was.
-    fn sort_under(&mut self, t: u32, doms: &mut Vec<u32>, fuel: &mut u32) -> Option<LevelId> {
+    /// The level l such that the type of t is `Sort l`, when it can be read off, else `PSORT_NONE`; t is well typed below
+    /// n binders of the types in `DOMS` (the last one is variable 0). A level that is zero for every assignment is given
+    /// as 0. The first n places of `DOMS` are left as they were.
+    #[inline(always)]
+    fn sort_under(&mut self, t: u32, n: usize, fuel: &mut u32) -> u32 {
         let r = nd(t);
-        *fuel = fuel.checked_sub(1 + r.nargs as u32)?;
         if r.tag == PI {
-            // the sort of a Pi is imax of the two: zero if and only if the body's is
-            doms.push(r.a);
-            let b = self.sort_under(r.b, doms, fuel);
-            doms.pop();
-            let b = b?;
-            if b == 0 {
-                return Some(0);
-            }
-            let a = self.sort_under(r.a, doms, fuel)?;
-            let l = self.lv.mk(crate::level::LNode::IMax(a, b));
-            return Some(self.zero_or(l));
+            return self.sort_of_pi(t, n, fuel);
         }
+        let need = 1 + r.nargs as u32;
+        if *fuel < need {
+            return PSORT_NONE;
+        }
+        *fuel -= need;
         let l = match r.tag {
-            SORT => {
-                let l = self.lv.mk(crate::level::LNode::Succ(r.a));
-                return Some(l);
-            }
+            SORT => return self.lv.mk(crate::level::LNode::Succ(r.a)),
             APP | CONST if r.c != 0 => {
                 // the head is a constant: its type after the arguments, under the arguments and the levels
                 let h = nd(r.head);
@@ -133,44 +128,67 @@ impl Kernel {
                         let mut x = t;
                         for _ in 0..e.a {
                             if nd(x).tag != APP {
-                                return None;
+                                return PSORT_NONE;
                             }
                             x = nd(x).a;
                         }
                         if nd(x).tag != APP {
-                            return None;
+                            return PSORT_NONE;
                         }
                         let a = nd(nd(x).b);
                         if a.tag != SORT {
-                            return None;
+                            return PSORT_NONE;
                         }
                         a.a
                     }
-                    _ => return None,
+                    _ => return PSORT_NONE,
                 }
             }
             BVAR | APP => {
                 // the head is a variable of the telescope: its type is written there
                 let h = nd(r.head);
-                if h.tag != BVAR || h.a as usize >= doms.len() || r.nargs == crate::heap::NARGS_MAX {
-                    return None;
+                if h.tag != BVAR || h.a as usize >= n || r.nargs == crate::heap::NARGS_MAX {
+                    return PSORT_NONE;
                 }
-                let mut d = doms[doms.len() - 1 - h.a as usize];
+                let mut d = unsafe { dom(n - 1 - h.a as usize) };
                 for _ in 0..r.nargs {
                     if nd(d).tag != PI {
-                        return None;
+                        return PSORT_NONE;
                     }
                     d = nd(d).b;
                 }
                 if nd(d).tag != SORT {
-                    return None;
+                    return PSORT_NONE;
                 }
                 nd(d).a
             }
-            _ => return None,
+            _ => return PSORT_NONE,
         };
-        Some(self.zero_or(l))
+        self.zero_or(l)
     }
+    /// The same for a Pi: its sort is imax of the two, zero if and only if the body's is.
+    #[inline(never)]
+    fn sort_of_pi(&mut self, t: u32, n: usize, fuel: &mut u32) -> u32 {
+        let r = nd(t);
+        let need = 1 + r.nargs as u32;
+        if *fuel < need {
+            return PSORT_NONE;
+        }
+        *fuel -= need;
+        // each Pi that is open has taken one from the fuel: there is room
+        unsafe { set_dom(n, r.a) }
+        let b = self.sort_under(r.b, n + 1, fuel);
+        if b == 0 || b == PSORT_NONE {
+            return b;
+        }
+        let a = self.sort_under(r.a, n, fuel);
+        if a == PSORT_NONE {
+            return a;
+        }
+        let l = self.lv.mk(crate::level::LNode::IMax(a, b));
+        self.zero_or(l)
+    }
+    #[inline(always)]
     fn zero_or(&mut self, l: LevelId) -> LevelId {
         if l != 0 && self.lv.is_zero(l) {
             0
@@ -178,4 +196,17 @@ impl Kernel {
             l
         }
     }
+}
+/// The types of the binders above the place that is looked at, the outermost first: those of the constant's type (at
+/// most `BITS`), then those inside (each has taken fuel).
+static mut DOMS: [u32; BITS + FUEL as usize + 1] = [0; BITS + FUEL as usize + 1];
+#[inline(always)]
+unsafe fn dom(i: usize) -> u32 {
+    debug_assert!(i < BITS + FUEL as usize);
+    *(std::ptr::addr_of!(DOMS) as *const u32).add(i)
+}
+#[inline(always)]
+unsafe fn set_dom(i: usize, d: u32) {
+    debug_assert!(i <= BITS + FUEL as usize);
+    *(std::ptr::addr_of_mut!(DOMS) as *mut u32).add(i) = d
 }

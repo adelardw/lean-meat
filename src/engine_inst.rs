@@ -12,6 +12,15 @@ use std::arch::x86_64::*;
 /// fewer of them than words in the pool (each stands in one; `POOL`).
 pub const LATE: u32 = 1;
 const _: () = assert!(LATE < NU && POOL < 1 << 30);
+/// Which of the variables 0 .. 7 of an environment are late, variable i in bit i. The highest lies
+/// first; p lies over the context.
+#[inline(always)]
+pub(crate) unsafe fn late8(p: *const u32) -> u64 {
+    const { assert!(LATE == 1) } // its lowest bit goes to the sign
+    let v = _mm256_loadu_si256(p.sub(7) as *const __m256i);
+    let v = _mm256_permute4x64_epi64::<0x4E>(_mm256_shuffle_epi32::<0x1B>(v));
+    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32::<31>(v))) as u64
+}
 #[inline(always)]
 pub(crate) fn late(v: u32) -> usize {
     number_of(v) as usize
@@ -26,6 +35,10 @@ pub(crate) fn as_late(th: &[Clo]) -> u32 {
     id_of(th.len() as u32 - 1) | LATE
 }
 const MEMO_WORK: u8 = 2;
+/// Words in the keys of the memo below many binders.
+const DEEP: usize = if cfg!(tiny) { 1 << 8 } else { 1 << 24 };
+/// So many closures of the walk's slots one question builds without a memo: most questions have a few.
+const OWN: u32 = if cfg!(any(tiny, audit)) { 0 } else { 64 };
 
 const _: () = assert!(DEPTH > 128);
 #[inline(always)]
@@ -139,17 +152,27 @@ impl Kernel {
     #[inline(never)]
     pub(crate) fn e_thunk(&mut self, v: u32) -> u32 {
         let i = late(v);
-        let c = self.en.th[i];
+        #[cfg(any(audit, debug_assertions))]
+        if i >= self.en.th.len() {
+            limit("AUDIT: a thunk that is not in the table")
+        }
+        // a LATE id names an entry that was pushed in this question and never removed while it is read
+        let c = unsafe { *self.en.th.get_unchecked(i) };
+        // a delayed argument may name the next one, millions deep: `e_inst` builds them before the loop asks for the stack
+        crate::tables::deep();
         if c.len == 0 && c.ls == 0 {
             if c.n & LATE == 0 {
                 return c.n;
             }
             let y = self.e_thunk(c.n);
-            self.en.th[i].n = y;
+            unsafe { self.en.th.get_unchecked_mut(i).n = y };
             return y;
         }
         let y = self.e_inst(c.n, c.off, c.len, c.ls, 0);
-        self.en.th[i] = Clo { n: y, off: 0, len: 0, ls: 0 };
+        unsafe {
+            let p = self.en.th.as_mut_ptr().add(i);
+            _mm_storeu_si128(p as *mut __m128i, _mm_cvtsi32_si128(y as i32));
+        }
         y
     }
     #[inline(never)]
@@ -184,6 +207,9 @@ impl Kernel {
                     return self.e_go_beta(n, v, p, ls);
                 }
             }
+        }
+        if d >= crate::heap::MASK_BITS && r.work >= MEMO_WORK {
+            return self.e_go_deep(n, r, p, lsk, d);
         }
         let memo = r.work >= MEMO_WORK && d < crate::heap::MASK_BITS;
         let (mut slot, mut key, mut big) = (0, [0u32; 4], false);
@@ -258,6 +284,60 @@ impl Kernel {
         }
         y
     }
+    /// `e_go` below so many binders that the mask says nothing. Rare, so its memo may be dear: a map that loses
+    /// nothing until it is full. Without it a term with sharing would be read once for each of its paths, which no
+    /// budget counts. Its key is the whole question: the node, the levels, the binders, and every entry the node can
+    /// read, as they lie there.
+    ///
+    /// An entry that is read is a node by then, not a thunk: the way here leads over a node at the last depth that has
+    /// a mask, with at least this node's `work`, and whoever reads that one builds every entry it reads (its key names
+    /// them; the loop builds them before it begins; the context has no thunks). So nothing is built in its place while
+    /// the answer is made, and the key is the same afterwards. A thunk between them that nobody reads makes the key
+    /// finer than it need be, never coarser. Should an entry be built late all the same, the key that is kept is the
+    /// one with the node in it: a thunk's number means another term in the next question.
+    #[inline(never)]
+    fn e_go_deep(&mut self, n: u32, r: &Rec, p: *const u32, lsk: u32, d: u32) -> u32 {
+        if r.range == RANGE_MAX {
+            limit("too many open binders")
+        }
+        #[cfg(audit)]
+        {
+            if !self.en.deep.is_empty() && self.en.deep_era != self.ex.era {
+                limit("AUDIT: the memo below many binders names nodes that are gone")
+            }
+            self.en.deep_era = self.ex.era
+        }
+        let len = (r.range as u32).saturating_sub(d) as usize;
+        let key = |k: &mut Vec<u32>| {
+            k.clear();
+            k.extend([n, lsk, d]);
+            for i in 0..len {
+                k.push(unsafe { *p.sub(i) })
+            }
+        };
+        let mut k = Vec::with_capacity(len + 3);
+        key(&mut k);
+        if let Some(&y) = self.en.deep.get(&k[..]) {
+            self.e_hit("the memo below many binders", y, |s| s.e_parts(n, r, p, lsk, d));
+            return y;
+        }
+        #[cfg(audit)]
+        let before = k.clone();
+        let y = self.e_parts(n, r, p, lsk, d);
+        key(&mut k);
+        #[cfg(audit)]
+        if k != before {
+            limit("AUDIT: an entry was built below many binders")
+        }
+        // a key is as long as the environment is: what is bounded is the words. Emptied, not declined: without a memo
+        // the answer is the same
+        if self.en.deep_words + k.len() > DEEP {
+            self.en.e_deep_forget()
+        }
+        self.en.deep_words += k.len();
+        self.en.deep.insert(k.into_boxed_slice(), y);
+        y
+    }
     /// The slots of the variables s0 .. s0 + 3 that are in m (its bit 0 is s0), the last one first, 0 for the others. p
     /// is over the context, so there is room below.
     #[inline(always)]
@@ -283,12 +363,36 @@ impl Kernel {
         self.e_slots(p, m);
         lanes8(p, m, s)
     }
-    /// The slots of m that are not built yet get built.
+    /// The slots of m that are not built yet get built, the lowest variable first. Each word is read when its turn
+    /// comes: building one slot may build another of the same environment.
     #[inline(never)]
     pub(crate) fn e_slots(&mut self, p: *const u32, mut m: u64) {
         while m != 0 {
-            self.e_slot(p, m.trailing_zeros());
+            let i = m.trailing_zeros();
+            if unsafe { *p.sub(i as usize) } & LATE != 0 {
+                self.e_late(p, i)
+            }
             m &= m - 1
+        }
+    }
+    /// Variable i of an environment, which is not built yet, gets built.
+    #[inline(never)]
+    pub(crate) fn e_late(&mut self, p: *const u32, i: u32) {
+        let q = unsafe { p.sub(i as usize) as *mut u32 };
+        let y = self.e_thunk(unsafe { *q });
+        unsafe { *q = y }
+    }
+    /// `e_slots` for a mask of more than eight bits: which slots of a window are late is one question. p lies over the
+    /// context, so there is room below for the last window.
+    #[inline(never)]
+    pub(crate) fn e_slots_wide(&mut self, p: *const u32, m: u64) {
+        let mut s = 0;
+        while s < u64::BITS && m >> s != 0 {
+            let late = unsafe { late8(p.sub(s as usize)) } & m >> s;
+            if late != 0 {
+                self.e_slots(p, late << s)
+            }
+            s += 8
         }
     }
     /// `e_sub` in the context itself (the first cells of the pool): there is no level to put in and everything is
@@ -562,6 +666,29 @@ impl Kernel {
         self.en.pool[t] = v;
         self.en.ptop += 1
     }
+    /// The `len` words of the pool from `off` on once more at its top: their new place. Eight at a time, so up to seven
+    /// behind the top are written, too, which are nobody's (the test builds put what is no node there).
+    #[inline(always)]
+    pub(crate) fn e_pool_again(&mut self, off: u32, len: u32) -> u32 {
+        use std::arch::x86_64::*;
+        let p = self.en.ptop;
+        if p as usize + len as usize + 8 > self.en.pool.len() {
+            limit("too many arguments")
+        }
+        #[cfg(any(audit, tiny))]
+        {
+            if off + len > p {
+                limit("AUDIT: arguments are copied over themselves")
+            }
+            self.en.pool[(p + len) as usize..][..8].fill(u32::MAX - 3)
+        }
+        let at = self.en.pool.as_mut_ptr();
+        for i in (0..len).step_by(8) {
+            unsafe { _mm256_storeu_si256(at.add((p + i) as usize) as *mut __m256i, _mm256_loadu_si256(at.add((off + i) as usize) as *const __m256i)) }
+        }
+        self.en.ptop += len;
+        p
+    }
     /// f applied to one node, beta-reduced.
     pub(crate) fn e_apply(&mut self, f: u32, x: u32) -> u32 {
         if nd(f).tag != LAM {
@@ -653,7 +780,7 @@ impl Kernel {
             let x = if c.val != 0 {
                 t
             } else {
-                let k = self.e_serial(id)[1];
+                let k = self.e_serial(id, i as usize)[1];
                 self.mk_cell(t, k, 0)
             };
             self.cl.cells[id as usize].node = x;
@@ -669,31 +796,29 @@ impl Kernel {
             self.e_cell(i);
         }
     }
-    /// The node of n read in the first `len` cells of the context if the memo of the context has it, else 0. It is
-    /// asked before any variable is looked at: the cell of the lowest one names every cell below it, so this one number
-    /// says what all of them stand for, whether `pool` has their nodes yet or not.
-    #[inline(always)]
-    fn e_ctx_known(&mut self, n: u32, len: u32) -> u32 {
-        let r = nd(n);
-        if r.range == 0 || r.range as u32 > len || r.flags & F_WIDE != 0 {
-            return 0;
-        }
-        unsafe {
-            let id = *self.cl.chain.get_unchecked((len - 1 - r.mask.trailing_zeros()) as usize);
-            let key = n as u64 | (id as u64) << 32;
-            let e = self.en.cm.as_ptr().add(_mm_crc32_u64(0, key) as usize & ((1 << CMB) - 1));
-            if (e as *const u64).read() != key || (*e)[2] != 0 {
-                return 0;
-            }
-            let y = (*e)[3];
-            #[cfg(audit)]
-            if asks!(self) {
-                self.e_ctx_sync(r, len);
-                let p = self.en.pool.as_ptr().add(len as usize - 1);
-                self.e_hit("the memo of the context, asked first", y, |k| k.e_ctx_new(n, p, 0));
-            }
-            y
-        }
+    /// Audit build: y is made again, which reads the nodes of n's variables in `pool`.
+    #[cfg(audit)]
+    #[inline(never)]
+    pub(crate) fn e_ctx_known_again(&mut self, n: u32, len: u32, y: u32) {
+        self.unfilled(|k| {
+            k.e_ctx_sync(nd(n), len);
+            let p = unsafe { k.en.pool.as_ptr().add(len as usize - 1) };
+            k.e_hit("the memo of the context, asked first", y, |k| k.e_ctx_new(n, p, 0));
+        })
+    }
+    /// Audit build: f asks what the normal build does not ask, and may put the context's nodes into `pool` for it. What
+    /// stood there comes back, so that somebody who reads `pool` and forgot to put his nodes there first finds in both
+    /// builds the same (`l_ctx_filled` says so).
+    #[cfg(audit)]
+    pub(crate) fn unfilled<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        // were the engine's nodes dropped, `cid` is emptied now and not by f: else the old names would come back
+        self.e_era();
+        let l = self.cl.chain.len();
+        let had = (self.en.pool[..l].to_vec(), self.en.cid[..l].to_vec());
+        let r = f(self);
+        self.en.pool[..l].copy_from_slice(&had.0);
+        self.en.cid[..l].copy_from_slice(&had.1);
+        r
     }
     /// The nodes of the variables r reads in the first `len` cells of the context go into `pool`.
     #[inline(always)]
@@ -713,16 +838,35 @@ impl Kernel {
     /// The node a closure stands for; local variables become cells.
     #[inline(always)]
     pub(crate) fn e_force(&mut self, x: Cl) -> u32 {
-        if is_ctx(x.e) && x.k == 0 {
-            let y = self.e_ctx_known(x.n, ctx_len(x.e));
-            if y != 0 {
-                return y;
-            }
+        if x.k != 0 {
+            return self.f_local(x);
         }
-        self.e_force_new(x)
+        if is_ctx(x.e) {
+            // a closed node stands for itself: the context has no levels to put in (`first_envs`). Node 0, a variable of
+            // the context, is closed too and goes on
+            if nd(x.n).range == 0 {
+                return if x.n != 0 { x.n } else { self.e_cell(x.e) };
+            }
+            return self.f_ctx(x.n, ctx_len(x.e));
+        }
+        self.f_pool(x.n, x.e)
+    }
+    /// An open node read in the first cells of the context, which the memo of the context does not know (`e_force`).
+    /// What `e_norm` does for it: a variable, or a variable at the head of a spine that stands for the value of a `let`,
+    /// goes the common way.
+    #[inline(never)]
+    pub(crate) fn e_force_ctx(&mut self, x: Cl) -> u32 {
+        let (r, len) = (nd(x.n), ctx_len(x.e));
+        let h = nd(r.head);
+        if h.tag == BVAR && (r.tag == BVAR || r.tag == APP && slot(len - 1 - h.a)[0] != 0) {
+            return self.e_force_new(x);
+        }
+        self.e_ctx_sync(r, len);
+        let p = unsafe { self.en.pool.as_ptr().add(len as usize - 1) };
+        self.l_ctx(x.n, p)
     }
     #[inline(never)]
-    fn e_force_new(&mut self, x: Cl) -> u32 {
+    pub(crate) fn e_force_new(&mut self, x: Cl) -> u32 {
         let x = self.e_norm(x);
         if x.n == 0 {
             return self.e_cell(x.e);
@@ -761,6 +905,31 @@ impl Kernel {
         self.en.ptop = p0;
         y
     }
+    /// The node of slot j.
+    #[inline(always)]
+    pub(crate) fn e_force_slot(&mut self, j: u32) -> u32 {
+        let [n, en] = *slot(j);
+        if n == 0 {
+            self.e_cell(en)
+        } else if en == 0 {
+            n
+        } else {
+            let c = Cl { n, e: en, k: 0 };
+            // the walk goes on comparing its own environments by their words: a node of the engine there would hide
+            // that two are one
+            if j < self.en.own {
+                if is_ctx(en) {
+                    self.e_force(c)
+                } else {
+                    self.e_force_own(c)
+                }
+            } else {
+                let v = self.e_force(c);
+                *slot(j) = [v, 0];
+                v
+            }
+        }
+    }
     #[inline(always)]
     fn e_force_var(&mut self, i: u32, x: Cl, e: Env, p0: u32, len: u32) {
         let v = if i < x.k {
@@ -771,24 +940,34 @@ impl Kernel {
             if i - x.k >= e.len {
                 return;
             }
-            let j = e.off + e.len - 1 - (i - x.k);
-            let [n, en] = *slot(j);
-            if n == 0 {
-                self.e_cell(en)
-            } else if en == 0 {
-                n
-            } else {
-                let v = self.e_force(Cl { n, e: en, k: 0 });
-                // the walk goes on comparing its own environments by their words: a node of the engine there would hide
-                // that two are one
-                if j >= self.en.own {
-                    *slot(j) = [v, 0]
-                }
-                v
-            }
+            self.e_force_slot(e.off + e.len - 1 - (i - x.k))
         };
         // `e_deep` was asked: over `PMAX` there is room for more variables than a node can have
         unsafe { *self.en.pool.get_unchecked_mut((p0 + len - 1 - i) as usize) = v };
+    }
+    /// A closure in a slot of the walk, whose slots keep no answer. Environments that share others are reached on many
+    /// ways: thirty with two slots each, one below the other, on 2^30. So from the `OWN`th such closure of one question
+    /// on each is built once. The key is the whole closure. It has no local binders, and the environments the walk made
+    /// do not change while the engine works on its question; when the question is over their numbers may be given to
+    /// others, and the map is emptied (`e_begin`). No budget is asked on the way, so nothing here was made while a
+    /// limit was hit (condition 43).
+    #[inline(always)]
+    fn e_force_own(&mut self, c: Cl) -> u32 {
+        self.en.owned += 1;
+        if self.en.owned <= OWN {
+            return self.e_force(c);
+        }
+        self.e_force_once(c)
+    }
+    #[inline(never)]
+    fn e_force_once(&mut self, c: Cl) -> u32 {
+        if let Some(&y) = self.en.once.get(&(c.n, c.e)) {
+            self.e_hit("the memo of the walk's closures", y, |k| k.e_force(c));
+            return y;
+        }
+        let y = self.e_force(c);
+        self.en.once.insert((c.n, c.e), y);
+        y
     }
     /// The shape of a context variable's type (over 1; 1: a `let`, or no shape), its number, the first number no
     /// variable up to it has. A variable is named by its type and by how many variables before it have a type of the
@@ -796,107 +975,75 @@ impl Kernel {
     /// share type and number: equal types have equal shapes, so the later one counts the earlier; and from the first
     /// `let` or type without a shape on the number is the position, which is over every count before it. Two shapes
     /// that share a number only count too many.
+    /// The cell `id` stands at place i of the context: below it in `chain` stand the cells below it.
     #[inline(always)]
-    pub(crate) fn e_serial(&mut self, id: u32) -> [u32; 3] {
-        if let Some(&s) = self.en.ser.get(id as usize) {
-            if s[0] != 0 {
-                return s;
-            }
+    pub(crate) fn e_serial(&mut self, id: u32, i: usize) -> [u32; 3] {
+        if self.en.ser.get(id as usize).is_none_or(|s| s[0] == 0) {
+            self.e_serial_slow(id, i)
         }
-        self.e_serial_slow(id)
+        self.en.ser[id as usize]
     }
     #[inline(never)]
-    fn e_serial_slow(&mut self, id: u32) -> [u32; 3] {
-        if self.en.ser.len() < self.cl.cells.len() {
-            let n = self.cl.cells.len() * 2;
-            self.en.ser.resize(n, [0; 3])
+    fn e_serial_slow(&mut self, id: u32, i: usize) {
+        // a cell is made after those below it, so its number is the greatest that is asked here
+        if self.en.ser.len() <= id as usize {
+            self.e_serial_room()
         }
-        // the cells below that have no number yet, the innermost first
-        // the list keeps its room from call to call
-        let mut todo = std::mem::take(&mut self.en.ser_todo);
-        let mut x = id;
-        while x != 0 && self.en.ser[x as usize][0] == 0 {
-            todo.push(x);
-            x = self.cl.cells[x as usize].next
-        }
-        while let Some(x) = todo.pop() {
-            let c = self.cl.cells[x as usize];
-            let r = nd(c.dom);
-            let h = nd(r.head);
-            let key = match (r.tag, h.tag) {
-                _ if c.val != 0 => None,
-                (SORT, _) => Some((1, r.a, 0)),
-                (PI, _) => Some((2, 0, 0)),
-                (CONST, _) | (APP, CONST) => Some((3 + nargs(c.dom) as u32, h.a, h.b)),
-                // a variable at the head: were it a `let`, everything after that `let` would have no shape
-                (BVAR, _) | (APP, BVAR) => Some((3 + nargs(c.dom) as u32, u32::MAX, 0)),
-                _ => None,
-            };
-            let below = if c.next == 0 { [2, 0, 0] } else { self.en.ser[c.next as usize] };
-            let mut shape = match key {
-                None => 1,
-                Some((a, b, c)) => unsafe {
-                    _mm_crc32_u64(_mm_crc32_u64(7, a as u64 | (b as u64) << 32), c as u64) as u32 | 2
-                },
-            };
-            if below[0] == 1 {
-                shape = 1
+        let (chain, ser) = (CHAIN_AT as *const u32, self.en.ser.as_mut_ptr());
+        // SAFETY: i is a place of the context, all cells up to it have numbers up to `id`, and `ser` is longer
+        unsafe {
+            // the cells below that have no number yet, the lowest first
+            let (mut j, mut shape, mut most) = (i, 2, 0);
+            while j > 0 {
+                let s = ser.add(*chain.add(j - 1) as usize);
+                if (*s)[0] != 0 {
+                    (shape, most) = ((*s)[0], (*s)[2]);
+                    break;
+                }
+                j -= 1
             }
-            let (mut same, mut depth, mut y) = (0, 0, c.next);
-            // the nearest variable of this shape has counted those before it
-            if shape != 1 {
-                while y != 0 {
-                    let z = self.en.ser[y as usize];
-                    if z[0] == shape {
-                        same = z[1] + 1;
-                        break;
+            while j <= i {
+                let x = *chain.add(j);
+                // without a shape the number is the place; else the nearest variable of this shape has counted those
+                // before it
+                let mut k = j as u32;
+                if shape != 1 {
+                    shape = e_shape_of(x);
+                    if shape != 1 {
+                        k = same_shape(chain, ser, j, shape)
                     }
-                    y = self.cl.cells[y as usize].next
                 }
                 #[cfg(audit)]
                 if asks!(self) {
-                    let (mut t, mut u) = (0, c.next);
+                    let (mut t, mut u, mut all) = (0, self.cl.cells[x as usize].next, 0);
                     while u != 0 {
                         t += (self.en.ser[u as usize][0] == shape) as u32;
+                        all += 1;
                         u = self.cl.cells[u as usize].next
                     }
-                    if t != same {
+                    if all as usize != j || k != if shape == 1 { all } else { t } {
                         limit("AUDIT: the number of a variable")
                     }
                 }
-                y = 0;
-            } else if below[0] == 1 {
-                depth = below[1] + 1;
-                #[cfg(audit)]
-                if asks!(self) {
-                    let (mut t, mut u) = (0, c.next);
-                    while u != 0 {
-                        t += 1;
-                        u = self.cl.cells[u as usize].next
-                    }
-                    if t != depth {
-                        limit("AUDIT: the depth of a variable")
-                    }
-                }
-                y = 0;
+                most = most.max(k + 1);
+                *ser.add(x as usize) = [shape, k, most];
+                j += 1
             }
-            while y != 0 {
-                same += (self.en.ser[y as usize][0] == shape) as u32;
-                depth += 1;
-                y = self.cl.cells[y as usize].next
-            }
-            let k = if shape == 1 { depth } else { same };
-            self.en.ser[x as usize] = [shape, k, below[2].max(k + 1)];
         }
-        self.en.ser_todo = todo;
-        self.en.ser[id as usize]
+    }
+    #[cold]
+    #[inline(never)]
+    fn e_serial_room(&mut self) {
+        let (v, n) = (&mut self.en.ser, self.cl.cells.len() * 2);
+        longer(v, n)
     }
     /// The cell of local binder i of the comparison (absolute position in `locs`).
-    fn e_local(&mut self, i: usize) -> u32 {
+    pub(crate) fn e_local(&mut self, i: usize) -> u32 {
         let (d, c) = self.en.locs[i];
         if c != 0 {
             return c;
         }
+        crate::tables::deep();
         // the domain was met when i binders were open
         let saved = std::mem::replace(&mut self.en.ln, i);
         let t = self.e_force(d);
@@ -906,6 +1053,58 @@ impl Kernel {
         c
     }
 }
+/// The shape of the type of cell x. 1: a `let`, or a type without a shape.
+/// SAFETY: x is a cell of the context.
+#[inline(always)]
+unsafe fn e_shape_of(x: u32) -> u32 {
+    let c = &*(CELLS_AT as *const Cell).add(x as usize);
+    if c.val != 0 {
+        return 1;
+    }
+    let r = nd(c.dom);
+    // the node at the head: the type itself when it is no application
+    let h = nd(r.head);
+    let (n, a, b) = if h.tag == CONST {
+        (3 + nargs(c.dom) as u32, h.a, h.b)
+    } else if h.tag == BVAR {
+        // a variable at the head: were it a `let`, everything after that `let` would have no shape
+        (3 + nargs(c.dom) as u32, u32::MAX, 0)
+    } else if r.tag == PI {
+        (2, 0, 0)
+    } else if r.tag == SORT {
+        (1, r.a, 0)
+    } else {
+        return 1;
+    };
+    _mm_crc32_u32(_mm_crc32_u64(7, a as u64 | (b as u64) << 32) as u32, n) | 2
+}
+/// How many of the cells at the places below j have this shape (over 1): one more than the nearest of them has counted,
+/// which is looked for eight places at a time.
+/// SAFETY: `ser` has an entry for each cell below j. The 64 bytes in front of the chain belong to its table, but what
+/// stands there is no cell: these lanes are not gathered.
+#[inline(always)]
+unsafe fn same_shape(chain: *const u32, ser: *const [u32; 3], j: usize, shape: u32) -> u32 {
+    let (want, mut at) = (_mm256_set1_epi32(shape as i32), j as i32);
+    while at > 0 {
+        at -= 8;
+        let ids = _mm256_loadu_si256(chain.offset(at as isize) as *const __m256i);
+        let words = _mm256_add_epi32(ids, _mm256_add_epi32(ids, ids));
+        let there = if at >= 0 {
+            _mm256_set1_epi32(-1)
+        } else {
+            _mm256_cmpgt_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(-at - 1))
+        };
+        let got = _mm256_mask_i32gather_epi32::<4>(_mm256_setzero_si256(), ser as *const i32, words, there);
+        let hits = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(got, want))) as u32;
+        if hits != 0 {
+            let y = *chain.offset(at as isize + 31 - hits.leading_zeros() as isize);
+            return (*ser.add(y as usize))[1] + 1;
+        }
+    }
+    0
+}
+// a cell's entry is three words, and its place in words has no sign
+const _: () = assert!(std::mem::size_of::<[u32; 3]>() == 12 && CELLS_MAX * 3 < 1 << 31);
 /// Field i when x is an application of a constructor of s to all its arguments.
 #[inline(always)]
 pub(crate) fn e_field(x: u32, s: u32, i: u32) -> Option<u32> {

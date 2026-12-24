@@ -2,20 +2,19 @@
 //! binders two terms are walked side by side and nothing is built before two heads differ.
 use crate::clo::*;
 use crate::engine::*;
+use crate::engine_head::OPEN;
 use crate::heap::*;
 use crate::info::*;
 use crate::kernel::*;
 use std::arch::x86_64::*;
 
+/// Pairs of binders one question may pass; more is exit 2: each has a number of its own.
+const BINDERS: u32 = if cfg!(tiny) { 33_000 } else { u32::MAX };
+
 /// Closures of this much work without local binders are built and compared as nodes; smaller ones are walked.
 const BUILD: u8 = 8;
 /// No environment is made for an unfolding when the slots are used up to here.
 const SOFT: u32 = 1 << 25;
-/// `Info::seen`: the engine has looked at the value of the definition. `nlam`, `body` are set, and S_VIS says that the
-/// body shows its head: no projection, recursor or operation stands there.
-pub(crate) const S_LOOK: u8 = 4;
-const S_VIS: u8 = 8;
-
 #[inline(always)]
 fn els(e: u32) -> u32 {
     env(e).ls
@@ -74,8 +73,7 @@ impl Kernel {
     /// How far from the ground the head is: -1 it stays, -2 nobody knows without reducing, else the height of the
     /// definition.
     #[inline(always)]
-    fn e_side(&self, n: u32) -> i64 {
-        let h = nd(nd(n).head);
+    fn e_side_head(&self, h: &Rec) -> i64 {
         match h.tag {
             CONST => {
                 let i = inf(h.a);
@@ -161,7 +159,7 @@ impl Kernel {
             return None;
         }
         let (e, off) = self.e_env(le.len + k, le.ls);
-        unsafe { std::ptr::copy_nonoverlapping(SLOTS.add(le.off as usize), SLOTS.add(off as usize), le.len as usize) }
+        copy_slots(le.off, off, le.len);
         let mut n = x.n;
         for i in (0..k).rev() {
             let r = nd(n);
@@ -176,6 +174,8 @@ impl Kernel {
                     [r.b, x.e]
                 }
             } else {
+                // `e_force` looks through this function before it asks
+                crate::tables::deep();
                 [self.e_force(Cl { n: r.b, ..x }), 0]
             };
             n = r.a;
@@ -183,16 +183,75 @@ impl Kernel {
         Some(Cl { n: b, e, k: 0 })
     }
     pub(crate) fn cw(&mut self, x: Cl, y: Cl) -> bool {
+        if x == y {
+            return true;
+        }
         let (x, y) = (self.e_norm(x), self.e_norm(y));
         x == y || self.cw1(x, y)
     }
     /// Two closures without local binders are built.
     #[inline(never)]
     fn cw_build(&mut self, x: Cl, y: Cl) -> bool {
-        let (a, b) = (self.e_force(x), self.e_force(y));
+        // a closed node without levels stands for itself: no environment is made or looked at
+        let a = if x.e == 0 && x.n != 0 && nd(x.n).range == 0 { x.n } else { self.e_force(x) };
+        let b = if y.e == 0 && y.n != 0 && nd(y.n).range == 0 { y.n } else { self.e_force(y) };
         self.e_conv(a, b)
     }
-    /// `cw` for two closures that `norm` has seen and that differ.
+    /// Two closures are equal by their arguments, and Lean's kernel computes them before it looks at those.
+    #[inline(never)]
+    fn cw_follow(&mut self, x: Cl, y: Cl) -> bool {
+        let i = inf(nd(nd(x.n).head).a);
+        if i.kind == K_REC {
+            // what the recursor takes apart is computed whatever variables there are
+            let n = nargs(x.n);
+            if !self.takes_apart(i, x, n) && !self.takes_apart(i, y, n) {
+                return true;
+            }
+        } else if self.cl_open(x, 2, true) || !self.computes(x.n) || self.cl_open(y, 3, true) {
+            return true;
+        }
+        // as they are written: `e_force` makes the very steps in which they differ
+        let (a, b) = (self.e_written(x, &mut IdMap::default()), self.e_written(y, &mut IdMap::default()));
+        if i.kind == K_REC || nd(a).cell | nd(b).cell == 0 {
+            self.e_follow(a, b, false)
+        }
+        !self.en.over
+    }
+    /// True: the term of a closure has a variable in it. False says nothing: it is looked for a few environments deep.
+    pub(crate) fn cl_open(&self, x: Cl, deep: u32, own: bool) -> bool {
+        let r = nd(x.n);
+        if r.cell != 0 {
+            return true;
+        }
+        if r.range as u32 > crate::heap::MASK_BITS || deep == 0 {
+            return false;
+        }
+        let mut m = r.mask;
+        while m != 0 {
+            let i = m.trailing_zeros();
+            m &= m - 1;
+            if i < x.k {
+                if own {
+                    return true;
+                }
+                continue;
+            }
+            let [n, e] = entry(x.e, i - x.k);
+            if n == 0 {
+                if !own && e as usize >= self.cl.chain.len() {
+                    continue;
+                }
+                // a binder of the running comparison lies behind the context
+                if e as usize >= self.cl.chain.len() || self.cl.cells[self.cl.chain[e as usize] as usize].val == 0 {
+                    return true;
+                }
+            } else if self.cl_open(Cl { n, e, k: 0 }, deep - 1, own) {
+                return true;
+            }
+        }
+        false
+    }
+    /// `cw` for two closures that `e_norm` has seen and that differ.
     #[inline(always)]
     fn cw1(&mut self, x: Cl, y: Cl) -> bool {
         self.en.cw += 1;
@@ -210,28 +269,46 @@ impl Kernel {
         }
         self.cw_walk(x, y)
     }
-    #[inline(never)]
+    #[inline(always)]
     fn cw_walk(&mut self, x: Cl, y: Cl) -> bool {
         if self.en.cw - self.en.cw0 > 48 && nd(x.n).tag != BVAR {
-            // a long comparison meets the same pair of closures again and again
-            let l = if x.k | y.k == 0 { 0 } else { self.en.locid };
-            let key = [x.n, x.e, x.k, y.n, y.e, y.k, l, self.en.check];
-            let s = unsafe {
-                let h = _mm_crc32_u64(l as u64, x.n as u64 | (y.n as u64) << 32);
-                _mm_crc32_u64(h, x.e as u64 | (y.e as u64) << 32) as usize & 0x3FFF
-            };
-            if self.en.cwm[s] == key {
-                return true;
-            }
-            let r = self.cw_go(x, y);
-            if r && !self.en.over {
-                self.en.cwm[s] = key
-            }
-            return r;
+            return self.cw_walk_memo(x, y);
         }
         self.cw_go(x, y)
     }
+    /// A long comparison meets the same pair of closures again and again.
+    #[inline(never)]
+    fn cw_walk_memo(&mut self, x: Cl, y: Cl) -> bool {
+        let l = if x.k | y.k == 0 { 0 } else { self.en.locid };
+        let key = [x.n, x.e, x.k, y.n, y.e, y.k, l, self.en.check];
+        let s = unsafe {
+            let h = _mm_crc32_u64(l as u64, x.n as u64 | (y.n as u64) << 32);
+            _mm_crc32_u64(h, x.e as u64 | (y.e as u64) << 32) as usize & 0x3FFF
+        };
+        if self.en.cwm[s] == key {
+            return true;
+        }
+        let r = self.cw_go(x, y);
+        if r && !self.en.over {
+            self.en.cwm[s] = key
+        }
+        r
+    }
+    /// Never written into `cw`, nor `e_cw_args` into this: a nest goes through both at each level, and with a profile the
+    /// compiler had put the whole of it into `cw`, so each level paid for two frames of it.
+    #[inline(never)]
     fn cw_go(&mut self, x: Cl, y: Cl) -> bool {
+        #[cfg(not(any(audit, shadow)))]
+        {
+            let sp = sp_now();
+            if sp < self.en.sp_min {
+                limit("too deep")
+            }
+            if self.en.ptop > PMAX {
+                limit("too deep")
+            }
+        }
+        #[cfg(any(audit, shadow))]
         self.e_deep();
         if x.n == 0 || y.n == 0 {
             return self.cw_build(x, y);
@@ -280,10 +357,10 @@ impl Kernel {
                     }
                     self.en.ln = ln + 1;
                     let l = std::mem::replace(&mut self.en.locid, self.en.nextloc);
-                    let Some(next) = self.en.nextloc.checked_add(1) else {
+                    if self.en.nextloc == BINDERS {
                         limit("too many binders in one comparison")
-                    };
-                    self.en.nextloc = next;
+                    }
+                    self.en.nextloc += 1;
                     let r = self.cw(Cl { n: rx.b, e: x.e, k: x.k + 1 }, Cl { n: ry.b, e: y.e, k: y.k + 1 });
                     self.en.locid = l;
                     self.en.ln = ln;
@@ -296,8 +373,9 @@ impl Kernel {
                 APP if rx.range > 0 || ry.range > 0 || x.e != 0 || y.e != 0 => {
                     let (hx, hy) = (nd(rx.head), nd(ry.head));
                     if rx.nargs == ry.nargs && hx.tag == CONST && hy.tag == CONST && hx.a == hy.a {
-                        let same = hx.b == hy.b && els(x.e) == els(y.e) || {
-                            let (l, m) = (self.lv.sub_list(hx.b, els(x.e)), self.lv.sub_list(hy.b, els(y.e)));
+                        let (lx, ly) = (els(x.e), els(y.e));
+                        let same = hx.b == hy.b && lx == ly || {
+                            let (l, m) = (self.lv.sub_list(hx.b, lx), self.lv.sub_list(hy.b, ly));
                             self.e_levels_eq(l, m)
                         };
                         if same {
@@ -305,23 +383,43 @@ impl Kernel {
                             let k = nargs(x.n);
                             let mask = if k <= i.arity as usize { i.pmask } else { 0 };
                             if k == nargs(y.n) {
-                                let lim = self.e_open_probe(self.e_budget(i));
-                                let r = self.e_cw_args(x, y, k, mask);
-                                let dry = self.e_close_probe(lim);
-                                if self.en.over {
-                                    return false;
+                                if !Self::e_has_budget(i) {
+                                    let r = self.e_cw_args(x, y, k, mask);
+                                    if self.en.over {
+                                        return false;
+                                    }
+                                    if r {
+                                        return !i.computed() || self.cw_follow(x, y);
+                                    }
+                                    if i.kind == K_IND {
+                                        return false;
+                                    }
+                                    failed = true;
+                                } else {
+                                    let lim = self.e_open_probe(self.e_budget(i));
+                                    let r = self.e_cw_args(x, y, k, mask);
+                                    let dry = self.e_close_probe(lim);
+                                    if self.en.over {
+                                        return false;
+                                    }
+                                    if r && !dry {
+                                        return i.kind != K_REC && !i.computed() || self.cw_follow(x, y);
+                                    }
+                                    if i.kind == K_IND && !dry {
+                                        return false;
+                                    }
+                                    if dry && (i.kind != K_DEF || self.en.trial) {
+                                        // built: `e_probe_again` has a limit for the reduction too, and what ran dry in
+                                        // a trial is not marked (`e_vain`)
+                                        self.en.dry += !self.en.trial as u32;
+                                        return self.cw_build(x, y);
+                                    }
+                                    failed = true;
                                 }
-                                if r && !dry {
-                                    return true;
-                                }
-                                if i.kind == K_IND && !dry {
-                                    return false;
-                                }
-                                failed = true;
                             }
                         }
                     } else if rx.nargs == ry.nargs && hx.tag == BVAR {
-                        // the same variable applied to arguments (a lambda there is gone after `norm`)
+                        // the same variable applied to arguments (a lambda there is gone after `e_norm`)
                         let p = if hx.a < x.k { [hx.a, u32::MAX] } else { entry(x.e, hx.a - x.k) };
                         let q = if hy.tag != BVAR {
                             [ry.head, 0]
@@ -345,7 +443,8 @@ impl Kernel {
             }
         }
         if (rx.range > 0 || ry.range > 0 || x.e != 0 || y.e != 0) && rx.tag != BVAR && ry.tag != BVAR {
-            let (u, v) = (self.e_side(x.n), self.e_side(y.n));
+            let (hx, hy) = (nd(rx.head), nd(ry.head));
+            let (u, v) = (self.e_side_head(hx), self.e_side_head(hy));
             if u != v && u != -2 && v != -2 {
                 // different heights, or a definition against something that stays: the higher one is unfolded where it
                 // stands
@@ -379,7 +478,7 @@ impl Kernel {
     }
     /// One look: a variable gives its entry, a closed node loses its environment.
     #[inline(always)]
-    fn e_look(&self, n: u32, e: u32, k: u32) -> Cl {
+    pub(crate) fn e_look(&self, n: u32, e: u32, k: u32) -> Cl {
         let r = nd(n);
         if r.range == 0 {
             return if r.flags & F_LP == 0 || els(e) == 0 { Cl { n, e: 0, k: 0 } } else { Cl { n, e, k: 0 } };
@@ -392,7 +491,66 @@ impl Kernel {
     }
     /// The arguments of two spines, the first one first (types before values); most pairs are the same closure after
     /// one look.
+    #[inline(never)]
     fn e_cw_args(&mut self, x: Cl, y: Cl, k: usize, mask: u64) -> bool {
+        if k > 8 || mask != 0 {
+            return self.e_cw_args_slow(x, y, k, mask);
+        }
+        let (mut a, mut b) = (x.n, y.n);
+        let same = x.e == y.e && x.k == y.k;
+        let same_ls = els(x.e) == els(y.e);
+        let mut i = k as u32;
+        // The pairs that stay wait in `pairs`, as in `e_cw_args_slow`. Not on the machine's stack: this function calls
+        // itself through `cw1`, and what it took there a file nested deep would pay at each level
+        let s0 = self.en.pairs.len();
+        self.en.pairs.reserve(8);
+        let base = self.en.pairs.as_mut_ptr();
+        let mut top = s0;
+        while i > 0 {
+            if a == b {
+                let r = nd(a);
+                if same || r.range == 0 && (r.flags & F_LP == 0 || same_ls) {
+                    break;
+                }
+            }
+            i -= 1;
+            let (ra, rb) = (nd(a), nd(b));
+            a = ra.a;
+            b = rb.a;
+            let (m, n) = (ra.b, rb.b);
+            if m == n {
+                let rm = nd(m);
+                if same || rm.range == 0 && (rm.flags & F_LP == 0 || same_ls) {
+                    continue;
+                }
+            }
+            let (u, v) = (self.e_norm(Cl { n: m, ..x }), self.e_norm(Cl { n, ..y }));
+            if u == v {
+                continue;
+            }
+            unsafe { base.add(top).write((u, v)) };
+            top += 1;
+        }
+        self.e_cw_waiting(s0, top)
+    }
+    /// The pairs that wait in `pairs` from s0 to top, the last one written first.
+    #[inline(always)]
+    fn e_cw_waiting(&mut self, s0: usize, mut top: usize) -> bool {
+        while top > s0 {
+            top -= 1;
+            // the slots from `top` on are free for the comparison below
+            let (u, v) = unsafe { self.en.pairs.as_ptr().add(top).read() };
+            unsafe { self.en.pairs.set_len(top) };
+            if !self.cw1(u, v) {
+                unsafe { self.en.pairs.set_len(s0) };
+                return false;
+            }
+        }
+        true
+    }
+    /// `e_cw_args` for more than eight arguments or a mask of proof positions.
+    #[inline(never)]
+    fn e_cw_args_slow(&mut self, x: Cl, y: Cl, k: usize, mask: u64) -> bool {
         let (mut a, mut b) = (x.n, y.n);
         let same = x.e == y.e && x.k == y.k;
         let same_ls = els(x.e) == els(y.e);
@@ -415,6 +573,7 @@ impl Kernel {
             let (ra, rb) = (nd(a), nd(b));
             a = ra.a;
             b = rb.a;
+            // (not a mask shifted along: one word more on the stack, at each level of a nest)
             if mask.checked_shr(i).unwrap_or(0) & 1 != 0 {
                 continue;
             }
@@ -432,17 +591,7 @@ impl Kernel {
             unsafe { base.add(top).write((u, v)) };
             top += 1;
         }
-        while top > s0 {
-            top -= 1;
-            // the slots from `top` on are free for the comparison below
-            let (u, v) = unsafe { self.en.pairs.as_ptr().add(top).read() };
-            unsafe { self.en.pairs.set_len(top) };
-            if !self.cw1(u, v) {
-                unsafe { self.en.pairs.set_len(s0) };
-                return false;
-            }
-        }
-        true
+        self.e_cw_waiting(s0, top)
     }
 }
 #[cold]
@@ -464,7 +613,9 @@ pub(crate) fn look_def_slow(name: u32) {
             }
             _ => false,
         };
+    let open = n >= 1 && n < OPEN as u32 && r.flags & F_WIDE == 0;
+    let proj = open && r.tag == PROJ && nd(r.c).tag == BVAR && nd(r.c).a < n;
     i.nlam = n.min(NLAM_MAX as u32) as u8;
     i.body = b;
-    i.seen |= S_BODY | S_LOOK | if ok { S_VIS } else { 0 };
+    i.seen |= S_LOOK | if ok { S_VIS } else { 0 } | if open { S_OPEN } else { 0 } | if proj { S_PROJFN } else { 0 };
 }

@@ -7,6 +7,9 @@
 //! of the parameters, (3) definitions that only pass on an argument, or give a closed term without levels (`peel`:
 //! delta and beta). Else: not known. Nothing here depends on the context, so programs and memos live for the whole run.
 use super::code::*;
+use crate::walk::walk_app::{th, TH_B1, TH_B2, TH_BIND, TH_FULL, TH_R, TH_REST, TH_S, TH_VARSEG, TH_YES};
+pub use super::code::{Head, BV, BVS, HEADS, SIG};
+use crate::clo::{DEPTH, DOMS_AT};
 use crate::heap::*;
 use crate::info::*;
 use crate::kernel::*;
@@ -15,53 +18,55 @@ use std::ptr::{addr_of, addr_of_mut};
 
 // The build with small tables fills and empties these all the time
 const OB: usize = if TINY { 1500 } else { 1 << 25 }; // words of code
-const PB: u32 = if TINY { 3 } else { 20 }; // places for programs
-const MB: u32 = if TINY { 2 } else { 20 }; // places of the memos of levels and of lifts
-const LB: u32 = if TINY { 2 } else { 16 }; // of the memo of closed patterns
-const TOP: usize = 64; // cells 0..64: the arguments of f from the end; then T, then what stands inside it
+pub const PB: u32 = if TINY { 3 } else { 20 }; // places for programs
+pub const MB: u32 = if TINY { 2 } else { 20 }; // places of the memos of levels and of lifts
+pub const LB: u32 = if TINY { 2 } else { 16 }; // of the memo of closed patterns
+pub const TOP: usize = 64; // cells 0..64: the arguments of f from the end; then T, then what stands inside it
+/// The place of a domain in `PROG`: the upper bits of the product with this number.
+pub const DOMAINS: u32 = 0x9E37_79B1;
+#[inline(always)]
+fn prog_place(a: u32) -> usize {
+    (a.wrapping_mul(DOMAINS) >> (32 - PB)) as usize
+}
 /// A memo of what was found equal. `key` 0: empty (no node, no list with an entry here has the number 0).
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct M4 {
+pub struct M4 {
     key: u64,
     c: u32,
     d: u32,
 }
 const M0: M4 = M4 { key: 0, c: 0, d: 0 };
-static mut OC: Al<[u32; OB]> = Al([0; OB]);
+pub static mut OC: Al<[u32; OB]> = Al([0; OB]);
 static mut OLEN: usize = 1;
-static mut PROG: Al<[[u32; 2]; 1 << PB]> = Al([[0; 2]; 1 << PB]); // domain -> its program
+pub static mut PROG: Al<[[u32; 2]; 1 << PB]> = Al([[0; 2]; 1 << PB]); // domain -> its program
 static mut NPROG: usize = 0;
-static mut ENVM: Al<[M4; 1 << MB]> = Al([M0; 1 << MB]); // (levels in the pattern, head of f) -> levels
-static mut LIFM: Al<[M4; 1 << MB]> = Al([M0; 1 << MB]); // (argument, node, by how much and below how many) found equal
-static mut LEVM: Al<[M4; 1 << LB]> = Al([M0; 1 << LB]); // (closed pattern, head of f) -> node
-static mut CELLS: Al<[u32; 1024]> = Al([0; 1024]);
+pub static mut ENVM: Al<[M4; 1 << MB]> = Al([M0; 1 << MB]); // (levels in the pattern, head of f) -> levels
+pub static mut LIFM: Al<[M4; 1 << MB]> = Al([M0; 1 << MB]); // (argument, node, by how much and below how many) found equal
+pub static mut LEVM: Al<[M4; 1 << LB]> = Al([M0; 1 << LB]); // (closed pattern, head of f) -> node
+pub static mut CELLS: Al<[u32; 1024]> = Al([0; 1024]);
 static mut LST: [(u32, u32, u32); 1024] = [(0, 0, 0); 1024];
 static mut LSN: [(u32, u32, u32, u32); 256] = [(0, 0, 0, 0); 256];
 static mut WALKS: u32 = 0;
 static mut WORK: [(u32, u32, u32); 512] = [(0, 0, 0); 512];
 
 // what a program is: one word, then
-const ID: u32 = 1; // node: closed, no parameter
-const VAR: u32 = 2; // argument k of f
-const ONE: u32 = 3; // kind and number, constant, levels, k: `C.{ls} #k`
-const GEN: u32 = 4; // segments
-const CON: u32 = 5; // constant, levels
-const SRT: u32 = 6; // level
-const LEV: u32 = 7; // node: closed, with parameters
-const STOP: u32 = 8;
+pub const ID: u32 = 1; // node: closed, no parameter
+pub const VAR: u32 = 2; // argument k of f
+pub const ONE: u32 = 3; // kind and number, constant, levels, k: `C.{ls} #k`
+pub const GEN: u32 = 4; // segments
+pub const CON: u32 = 5; // constant, levels
+pub const SRT: u32 = 6; // level
+pub const LEV: u32 = 7; // node: closed, with parameters
+pub const STOP: u32 = 8;
 // a segment: cell | arguments << 16 | S_* << 24 | last << 31, kind and number, constant, levels, then words
-const S_FULL: u32 = 0; // a constant with all its arguments
-const S_REST: u32 = 1; // the last arguments, then a word for what is left
-const S_VAR: u32 = 2; // the same below a variable: there may be more arguments on the other side
-const S_BIND: u32 = 3; // a lambda or Pi: body, then binder type
-                       // a word: this very node (its low bits are 0); k << 2 | W_ARG: argument k of f; or, with more
-                       // above bit 4,
-const W_ARG: u32 = 1;
-const W_LEV: u32 = 2; // next word: a pattern without open variables, with parameters
-const W_SKIP: u32 = 2 | 1 << 2;
-const W_CELL: u32 = 2 | 2 << 2; // cell << 4: goes to it and has a segment of its own
-const W_VAR: u32 = 2 | 3 << 2; // d << 12 | k << 4: argument k of f below d binders
+pub const S_FULL: u32 = 0; // a constant with all its arguments
+pub const S_REST: u32 = 1; // the last arguments, then a word for what is left
+pub const S_VAR: u32 = 2; // the same below a variable: there may be more arguments on the other side
+pub const S_BIND: u32 = 3; // a lambda or Pi: body, then binder type
+
+// a word of a threaded program is the place of its handler and its operand: this very node, k, d << 6 | k (d, k < 64),
+// cell, or a pattern with levels; a segment is its handler, the word before, its signature, its constant, its levels
 const _: () = assert!(NU == 4);
 // levels: 0 none; the number of a list, or of a level with L_SORT; L_LP: with parameters
 const L_LP: u32 = 1 << 30;
@@ -145,7 +150,7 @@ impl Kernel {
             end
         };
         let tab = addr_of_mut!(PROG) as *mut [u32; 2];
-        let mut i = _mm_crc32_u32(0, p0) as usize & ((1 << PB) - 1);
+        let mut i = prog_place(p0);
         while (*tab.add(i))[0] != 0 {
             i = (i + 1) & ((1 << PB) - 1)
         }
@@ -164,7 +169,8 @@ impl Kernel {
             ls
         }
     }
-    /// Writes the program of p at o; where it ends, 0: no program.
+    /// Writes the program of p at o; where it ends, 0: no program. A segment is its handler and four words; a word is
+    /// the place of its handler and its operand (two words), and the last word goes to the handler that says yes.
     unsafe fn one_words(&mut self, p: u32, c: *mut u32, o: usize) -> usize {
         let r = nd(p);
         macro_rules! put { ($($i:literal $v:expr),*) => {{ $(*c.add(o + $i) = $v;)* }} }
@@ -212,18 +218,19 @@ impl Kernel {
                 return 0;
             }
             let r = nd(x);
-            last = e;
+            // a word: the handler of its mode (0 down the spine, 1 the rest word, 2 a binder's body, 3 its type) and its
+            // operand: node, k, d << 6 | k, cell, or the pattern
             macro_rules! word {
-                ($y:expr, $d:expr) => {{
+                ($y:expr, $d:expr, $base:expr) => {{
                     let (y, d) = (peel($y), $d);
                     let q = nd(y);
                     if q.range as u32 <= d {
                         if q.flags & F_LP == 0 {
-                            *c.add(e) = y
+                            *c.add(e) = th($base + 1);
+                            *c.add(e + 1) = y;
                         } else {
-                            *c.add(e) = W_LEV;
-                            e += 1;
-                            *c.add(e) = y
+                            *c.add(e) = th($base + 5);
+                            *c.add(e + 1) = y;
                         }
                     } else if q.tag == BVAR {
                         let k = q.a - d;
@@ -231,17 +238,24 @@ impl Kernel {
                             return 0;
                         }
                         da = da.max(k + 1);
-                        *c.add(e) = if d == 0 { k << 2 | W_ARG } else { W_VAR | d << 12 | k << 4 };
+                        if d == 0 {
+                            *c.add(e) = th($base);
+                            *c.add(e + 1) = k;
+                        } else {
+                            *c.add(e) = th($base + 4);
+                            *c.add(e + 1) = d << 6 | k;
+                        }
                     } else {
                         if nc > 1000 || n >= 500 || q.range == RANGE_MAX {
                             return 0;
                         }
                         *work.add(n) = (nc, y, d);
                         n += 1;
-                        *c.add(e) = W_CELL | nc << 4;
+                        *c.add(e) = th($base + 3);
+                        *c.add(e + 1) = nc;
                         nc += 1;
                     }
-                    e += 1;
+                    e += 2;
                 }};
             }
             match r.tag {
@@ -253,7 +267,7 @@ impl Kernel {
                     } // the head is a lambda, a projection, ..
                     let mask = if h.tag == CONST && m <= 64 { self.tele(h.a).pmask } else { 0 };
                     let k0 = e;
-                    e += 4;
+                    e += 5;
                     let (mut y, mut pos) = (x, m);
                     loop {
                         let q = nd(y);
@@ -262,41 +276,50 @@ impl Kernel {
                         }
                         if m - pos >= 60 {
                             return 0;
-                        } // before anything is written: a segment is at most 4 + 2 * 61 words
+                        } // before anything is written: a segment is at most 5 + 2 * 61 words
                         pos -= 1;
                         y = q.a;
                         if mask >> (pos & 63) & 1 != 0 {
-                            *c.add(e) = W_SKIP;
-                            e += 1;
+                            *c.add(e) = th(TH_S + 2);
+                            *c.add(e + 1) = 0;
+                            e += 2;
                             continue;
                         }
-                        word!(q.b, d);
+                        word!(q.b, d, TH_S);
                     }
                     let full = pos == 0 && h.tag == CONST;
-                    *c.add(k0) = cell
-                        | (m - pos) << 16
-                        | if full {
-                            S_FULL
-                        } else if h.tag == BVAR {
-                            S_VAR
-                        } else {
-                            S_REST
-                        } << 24;
-                    *c.add(k0 + 1) = sig(r);
-                    *c.add(k0 + 2) = h.a;
-                    *c.add(k0 + 3) = if full { self.one_list(h.b) } else { 0 };
+                    let kind = if full {
+                        S_FULL
+                    } else if h.tag == BVAR {
+                        S_VAR
+                    } else {
+                        S_REST
+                    };
+                    *c.add(k0) = th(match kind {
+                        S_FULL => TH_FULL,
+                        S_VAR => TH_VARSEG,
+                        _ => TH_REST,
+                    });
+                    *c.add(k0 + 1) = cell | (m - pos) << 16 | kind << 24;
+                    *c.add(k0 + 2) = sig(r);
+                    *c.add(k0 + 3) = h.a;
+                    *c.add(k0 + 4) = if full { self.one_list(h.b) } else { 0 };
+                    last = k0 + 1;
                     if !full {
-                        word!(y, d)
+                        word!(y, d, TH_R)
                     }
                 }
                 LAM | PI => {
-                    *c.add(e) = cell | 2 << 16 | S_BIND << 24;
-                    *c.add(e + 1) = sig(r);
-                    *c.add(e + 2) = 0;
-                    *c.add(e + 3) = 0;
-                    e += 4;
-                    word!(r.b, d + 1);
-                    word!(r.a, d);
+                    let k0 = e;
+                    e += 5;
+                    *c.add(k0) = th(TH_BIND);
+                    *c.add(k0 + 1) = cell | 2 << 16 | S_BIND << 24;
+                    *c.add(k0 + 2) = sig(r);
+                    *c.add(k0 + 3) = 0;
+                    *c.add(k0 + 4) = 0;
+                    last = k0 + 1;
+                    word!(r.b, d + 1, TH_B1);
+                    word!(r.a, d, TH_B2);
                 }
                 _ => return 0,
             }
@@ -304,17 +327,18 @@ impl Kernel {
         *c.add(last) |= 1 << 31;
         *c.add(o) = GEN | da << 8;
         // one argument: C.{ls} #k
-        if n == 1 && *c.add(o + 1) >> 16 & 0x7fff == 1 && *c.add(o + 5) & 3 == W_ARG {
-            let (s, h, l, k) = (*c.add(o + 2), *c.add(o + 3), *c.add(o + 4), *c.add(o + 5) >> 2);
+        if n == 1 && *c.add(o + 2) >> 16 & 0x7fff == 1 && *c.add(o + 6) == th(TH_S) {
+            let (s, h, l, k) = (*c.add(o + 3), *c.add(o + 4), *c.add(o + 5), *c.add(o + 7));
             put!(0 ONE, 1 s, 2 h, 3 l, 4 k);
             return o + 5;
         }
-        e
+        *c.add(e) = th(TH_YES);
+        e + 1
     }
     /// The levels l of the pattern under the levels of the head numbered env = the levels m, by the complete
     /// comparison.
     #[inline(never)]
-    unsafe fn one_env(&mut self, z: *mut M4, key: u64, l: u32, env: u32, m: u32) -> bool {
+    pub unsafe fn one_env(&mut self, z: *mut M4, key: u64, l: u32, env: u32, m: u32) -> bool {
         // 0: the constant has no stamp (`see_const`): nobody knows its levels
         if l & L_LP != 0 && env == 0 {
             return false;
@@ -344,7 +368,7 @@ impl Kernel {
     }
     /// The pattern p, no variable of its own scope open, under the levels of the head env = the node t.
     #[inline(never)]
-    unsafe fn one_closed(&mut self, p: u32, env: u32, t: u32) -> bool {
+    pub unsafe fn one_closed(&mut self, p: u32, env: u32, t: u32) -> bool {
         let key = p as u64 | (env as u64) << 32;
         let z = (addr_of_mut!(LEVM) as *mut M4).add(_mm_crc32_u64(0, key) as usize & ((1 << LB) - 1));
         if (*z).key == key && (*z).c == t {
@@ -386,18 +410,24 @@ impl Kernel {
     /// The program of the domain a of f, for the type t of a variable, read e binders further in.
     #[inline(always)]
     pub(super) unsafe fn one_sided<const Z: bool>(&mut self, f: u32, a: u32, t: u32, e: u32) -> bool {
-        self.one1::<Z>(f, a, t, e) || self.one_again::<Z>(f, a, t, e)
+        let yes = self.one1::<Z>(f, a, t, e);
+        // the machine code of walk_app.rs says the same, to the judge's wrong questions too
+        #[cfg(audit)]
+        if !Z {
+            self.audit_twin(f, a, t, e, yes)
+        }
+        yes || self.one_again::<Z>(f, a, t, e)
     }
     #[cold]
     #[inline(never)]
-    unsafe fn one_again<const Z: bool>(&mut self, f: u32, a: u32, t: u32, e: u32) -> bool {
+    pub unsafe fn one_again<const Z: bool>(&mut self, f: u32, a: u32, t: u32, e: u32) -> bool {
         let u = peel(t);
         u != t && self.one1::<Z>(f, a, u, e)
     }
     #[inline(always)]
     unsafe fn one1<const Z: bool>(&mut self, f: u32, a: u32, t: u32, e: u32) -> bool {
         let tab = addr_of!(PROG) as *const [u32; 2];
-        let mut i = _mm_crc32_u32(0, a) as usize & ((1 << PB) - 1);
+        let mut i = prog_place(a);
         let o = loop {
             let z = *tab.add(i);
             if z[0] == a {
@@ -464,6 +494,7 @@ impl Kernel {
         let env = *stamp(nd(f).head);
         let mut pc = c.add(1);
         loop {
+            pc = pc.add(1); // the place of the segment's handler
             let z = *pc;
             let mut x = *s.add((z & 0xffff) as usize);
             let r = nd(x);
@@ -484,49 +515,41 @@ impl Kernel {
             }
             pc = pc.add(4);
             macro_rules! word {
-                ($y:expr) => {{
-                    let (y, w) = ($y, *pc);
-                    pc = pc.add(1);
-                    if w & 3 == W_ARG {
-                        if !lift::<Z>(*s.add((w >> 2) as usize), y, e, 0) {
+                ($y:expr, $base:expr) => {{
+                    let (y, h, w) = ($y, *pc, *pc.add(1));
+                    pc = pc.add(2);
+                    if h == th($base) {
+                        if !lift::<Z>(*s.add(w as usize), y, e, 0) {
                             return false;
                         }
-                    } else if w & 3 == 0 {
+                    } else if h == th($base + 1) {
                         if w != y {
                             return false;
                         }
-                    } else {
-                        match w >> 2 & 3 {
-                            1 => {}
-                            2 => *s.add((w >> 4) as usize) = y,
-                            3 => {
-                                if !lift::<Z>(*s.add((w >> 4 & 63) as usize), y, e, w >> 12) {
-                                    return false;
-                                }
-                            }
-                            _ => {
-                                let p = *pc;
-                                pc = pc.add(1);
-                                if !self.one_closed(p, env, y) {
-                                    return false;
-                                }
-                            }
+                    } else if h == th($base + 2) {
+                    } else if h == th($base + 3) {
+                        *s.add(w as usize) = y;
+                    } else if h == th($base + 4) {
+                        if !lift::<Z>(*s.add((w & 63) as usize), y, e, w >> 6) {
+                            return false;
                         }
+                    } else if !self.one_closed(w, env, y) {
+                        return false;
                     }
                 }};
             }
             if kind == S_BIND {
-                word!(r.b);
-                word!(r.a)
+                word!(r.b, TH_B1);
+                word!(r.a, TH_B2)
             } else {
                 while m != 0 {
                     let r = nd(x);
                     x = r.a;
-                    word!(r.b);
+                    word!(r.b, TH_S);
                     m -= 1
                 }
                 if kind != S_FULL {
-                    word!(x)
+                    word!(x, TH_R)
                 }
             }
             if z >> 31 != 0 {
@@ -537,7 +560,7 @@ impl Kernel {
 }
 /// c = t with its variables from d on read e further in. Z: e may be 0 or negative (modulo 2^32); else it is from 1.
 #[inline(always)]
-pub(super) unsafe fn lift<const Z: bool>(c: u32, t: u32, e: u32, d: u32) -> bool {
+pub unsafe fn lift<const Z: bool>(c: u32, t: u32, e: u32, d: u32) -> bool {
     if Z && e | d == 0 {
         return c == t;
     } // the same place
@@ -562,8 +585,18 @@ pub(super) unsafe fn lift<const Z: bool>(c: u32, t: u32, e: u32, d: u32) -> bool
     lift_slow(z, c, t, e, d)
 }
 #[inline(never)]
-unsafe fn lift_slow(z: *mut M4, c: u32, t: u32, e: u32, d: u32) -> bool {
-    WALKS = WALKS.wrapping_add(1);
+pub unsafe fn lift_slow(z: *mut M4, c: u32, t: u32, e: u32, d: u32) -> bool {
+    if let Some(yes) = super::code::shifted(c, t, e.wrapping_sub(d), d) {
+        if yes {
+            *z = M4 { key: c as u64 | (t as u64) << 32, c: e.wrapping_add(1 << 13) | d << 26, d: 0 }
+        }
+        return yes;
+    }
+    lift_walk(z, c, t, e, d)
+}
+#[inline(never)]
+unsafe fn lift_walk(z: *mut M4, c: u32, t: u32, e: u32, d: u32) -> bool {
+    WALKS = WALKS.wrapping_add(1) & LAST_ROUND;
     let walk = WALKS; // a pair met before in this walk is not walked again
     if walk == 0 {
         for v in (*addr_of_mut!(LSN)).iter_mut() {
@@ -702,50 +735,94 @@ impl Kernel {
         }
         (t, e)
     }
+    /// The type of the pattern `r` (a variable, or an application of a variable) read `dom` as the function's domain:
+    /// its type t and the shift e. (0, 0): not in sight. The common kinds by hand; a lambda at the head, and the rest,
+    /// as `place`.
+    #[inline(always)]
+    fn place_var(&self, r: &Rec, id: u32, dom: bool) -> (u32, u32) {
+        if r.tag != APP {
+            // a variable: no binder passed, nothing to unfold
+            let h = nd(id);
+            if h.tag != BVAR {
+                return if dom { self.place(r, id, true) } else { (0, 0) };
+            }
+            let top = self.cl.chain.len();
+            if h.a as usize >= top {
+                return (0, 0);
+            }
+            // the type of variable h.a stands beside the chain, written with it by `push` and walk_app.rs
+            let t = unsafe { *(DOMS_AT as *const u32).add(DEPTH - top + h.a as usize) };
+            let t = if dom {
+                let p = nd(t);
+                if p.tag != PI {
+                    return (0, 0);
+                }
+                p.a
+            } else {
+                t
+            };
+            if !is_file(t) {
+                return (0, 0);
+            }
+            return (t, h.a + 1);
+        }
+        let h = nd(r.head);
+        if h.tag != BVAR {
+            return self.place(r, id, dom);
+        }
+        let top = self.cl.chain.len();
+        if h.a as usize >= top {
+            return (0, 0);
+        }
+        let m = r.nargs as u32;
+        let mut t = unsafe { *(DOMS_AT as *const u32).add(DEPTH - top + h.a as usize) };
+        let e = (h.a + 1).wrapping_sub(m);
+        if m >= NARGS_64 as u32 {
+            return (0, 0);
+        }
+        for _ in 0..m {
+            let p = nd(t);
+            if p.tag != PI {
+                return (0, 0);
+            }
+            t = p.b
+        }
+        if dom {
+            let p = nd(t);
+            if p.tag != PI {
+                return (0, 0);
+            }
+            t = p.a
+        }
+        if nd(t).mask & ((1u64 << m) - 1) != 0 || !is_file(t) {
+            return (0, 0);
+        }
+        (t, e)
+    }
     /// n is an APP of the file, its function and its argument (no lambda, no `let`) are well typed in the present
     /// context. True: the argument has the type the function wants. For the pairs in which at least one side is no
     /// constant applied: the type of one side is a node of the context's, that of the other a pattern under its spine,
-    /// or such a node too.
+    /// or such a node too. `r` and `x` are `nd(n)` and `nd(r.b)`, which the caller has; the caller has asked that n is
+    /// an application of the spine (`open` in `app`, `.Largs` in walk_app.rs) and that x is an application, a constant
+    /// or a variable (`argument_at`), so neither tag is asked again here.
     #[inline(never)]
-    pub fn pair_more(&mut self, n: u32) -> bool {
-        let r = nd(n);
-        let x = nd(r.b);
-        if r.tag != APP || x.tag != APP && x.tag != CONST && x.tag != BVAR {
-            return false;
-        }
-        let known = x.tag != BVAR && x.c != 0;
+    pub fn pair_more(&mut self, r: &Rec, x: &Rec) -> bool {
         if r.c != 0 {
-            if known || x.tag == CONST {
-                return false;
-            } // asked when it was read
-            let (t, e) = self.place(x, r.b, false);
-            if t == 0 {
-                return false;
-            }
-            #[cfg(audit)]
-            self.audit_where(r.b, false, t, e);
-            let a = nd(nd(r.a).c).a;
-            let yes = unsafe { self.one_sided::<true>(r.a, a, t, e) };
-            #[cfg(audit)]
-            self.audit_more(r.a, a, t, e, yes);
-            return yes;
+            return self.pair_more_rc(r, x);
         }
-        let (d, e) = self.place(nd(r.a), r.a, true);
+        let (d, e) = self.place_var(nd(r.a), r.a, true);
         if d == 0 {
             return false;
         }
         #[cfg(audit)]
         self.audit_where(r.a, true, d, e);
-        if known {
-            let yes = unsafe { self.one_sided::<true>(r.b, x.c, d, e) };
-            #[cfg(audit)]
-            self.audit_more(r.b, x.c, d, e, yes);
-            return yes;
+        if x.tag != BVAR && x.c != 0 {
+            return self.pair_more_known(r, x, d, e);
         }
         if x.tag == CONST {
             return false;
         }
-        let (t, i) = self.place(x, r.b, false);
+        let (t, i) = self.place_var(x, r.b, false);
         if t == 0 {
             return false;
         }
@@ -762,6 +839,32 @@ impl Kernel {
         }
         yes
     }
+    /// The part of `pair_more` where the function's type is read (`r.c != 0`): the argument is the pattern.
+    #[inline(never)]
+    fn pair_more_rc(&mut self, r: &Rec, x: &Rec) -> bool {
+        if x.tag == CONST || x.tag != BVAR && x.c != 0 {
+            return false;
+        } // asked when it was read
+        let (t, e) = self.place_var(x, r.b, false);
+        if t == 0 {
+            return false;
+        }
+        #[cfg(audit)]
+        self.audit_where(r.b, false, t, e);
+        let a = nd(nd(r.a).c).a;
+        let yes = unsafe { self.one_sided::<true>(r.a, a, t, e) };
+        #[cfg(audit)]
+        self.audit_more(r.a, a, t, e, yes);
+        yes
+    }
+    /// The part of `pair_more` where the argument's type is known (`x.c != 0`): the one-sided program of it.
+    #[inline(never)]
+    fn pair_more_known(&mut self, r: &Rec, x: &Rec, d: u32, e: u32) -> bool {
+        let yes = unsafe { self.one_sided::<true>(r.b, x.c, d, e) };
+        #[cfg(audit)]
+        self.audit_more(r.b, x.c, d, e, yes);
+        yes
+    }
 }
 
 /// The judge of what is asked here, in the audit build only: terms built by plain substitution, compared node by node.
@@ -769,6 +872,19 @@ impl Kernel {
 use super::audit::cross;
 #[cfg(audit)]
 impl Kernel {
+    /// `one1` has just answered `yes`: what does its twin in machine code say?
+    unsafe fn audit_twin(&mut self, f: u32, a: u32, t: u32, e: u32, yes: bool) {
+        static mut TWINS: [u64; 3] = [0; 3];
+        let z = crate::walk::walk_app::lke_one(self, f, a, t, e);
+        TWINS[z as usize] += 1;
+        if z != 2 && (z == 1) != yes {
+            limit(&format!("AUDIT: pair: a one-sided program: {z}, in plain code: {yes} ({f} {a} {t} {e})"))
+        }
+        let [no, yes, none] = TWINS;
+        if (no + yes + none).is_power_of_two() && no + yes >= 1 << 20 {
+            eprintln!("audit: one-sided programs in machine code: no {no}, yes {yes}, not answered there {none}")
+        }
+    }
     /// is the pattern p under the spine f (f 0: the node p itself) the node t with its variables moved by e? Every yes
     /// is judged, and wrong questions are asked with it: the shift off by one, a node of another question, one subterm
     /// of the spine changed, the spine of another question.
@@ -977,4 +1093,13 @@ impl Kernel {
         memo.insert(n, m);
         m
     }
+}
+
+/// The test builds: the nodes in the memos. `ENVM` has none: its key is a level or a list, and the number of a head's
+/// record (`HEADS`), as the upper half of `LEVM`'s key.
+#[cfg(any(audit, tiny))]
+#[allow(static_mut_refs)]
+pub unsafe fn memos() -> impl Iterator<Item = (&'static str, u64)> {
+    let lifts = LIFM.0.iter().map(|z| ("lifted arguments", z.key));
+    lifts.chain(LEVM.0.iter().map(|z| ("closed patterns", z.key << 32 | z.c as u64)))
 }

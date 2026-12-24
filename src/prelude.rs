@@ -89,7 +89,7 @@ pub struct Prelude {
     byte_array_is_valid_utf8: NameId,
     nat_add: NameId,
     nat_sub: NameId,
-    nat_mul: NameId,
+    pub nat_mul: NameId,
     nat_div: NameId,
     nat_mod: NameId,
     nat_gcd: NameId,

@@ -18,7 +18,7 @@ struct Judge {
     alike: std::collections::BTreeMap<(u32, u32), Vec<u32>>,
     known: usize,
     /// by key, the two terms of a question written out in this era
-    questions: std::collections::BTreeMap<super::Key, (u32, u32)>,
+    questions: std::collections::BTreeMap<[u64; super::WORDS], (u32, u32)>,
     era: u32,
     keys: u64,
     /// `audit_level` is at work
@@ -320,7 +320,7 @@ impl Kernel {
     /// Every question that gets a key, whatever the answer: the same key must always stand for the same two terms,
     /// written out by the plain rules with the context's variables as nodes. So a key that forgets something is found
     /// as soon as two questions differ in it alone.
-    pub(super) fn audit_question(&mut self, x: Cl, y: Cl, key: &super::Key) {
+    pub(super) fn audit_question(&mut self, x: Cl, y: Cl, key: [u64; super::WORDS]) {
         if self.audit_skip() {
             return;
         }
@@ -338,7 +338,7 @@ impl Kernel {
         }
         let mut memo = Default::default();
         let (Ok(a), Ok(b)) = (self.plain_force(x, &mut memo), self.plain_force(y, &mut memo)) else { return };
-        let old = *c.questions.entry(*key).or_insert((a, b));
+        let old = *c.questions.entry(key).or_insert((a, b));
         // a term that was written before the file had its node keeps the engine's number: then the terms are gone
         // through
         if !letter(old.0, a) || !letter(old.1, b) {

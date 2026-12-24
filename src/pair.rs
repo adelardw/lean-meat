@@ -20,6 +20,9 @@ mod audit;
 mod judge;
 #[path = "pair_code.rs"]
 mod code;
+#[cfg(any(audit, tiny))]
+pub use code::nodes_that_stay;
+pub use code::{BELOW, CODE, WIN_AT, WIN_BYTES};
 #[path = "pair_compile.rs"]
 mod compile;
 #[path = "pair_run.rs"]
@@ -35,9 +38,46 @@ use crate::heap::*;
 use crate::kernel::*;
 use crate::level::LNode;
 use code::*;
-use dom::doms;
-pub use dom::map_ctx;
 
+// What the machine code does not do itself, called from there: r is the record of the node where it is.
+/// This node is for the plain code.
+#[inline(never)]
+unsafe extern "C" fn plain(k: *mut Kernel, r: *mut Rec) {
+    let k = the_kernel(k);
+    k.pair_node(id_at(r))
+}
+#[inline(always)]
+fn id_at(r: *const Rec) -> u32 {
+    ((r as usize - BASE) / (32 / NU as usize)) as u32
+}
+#[inline(always)]
+fn key_of(r: &Rec) -> u64 {
+    (nd(nd(r.a).c).a as u64) << 32 | nd(r.b).c as u64
+}
+/// The pair has no program yet. True: it has one now, and the machine code meets the node again.
+#[inline(never)]
+unsafe extern "C" fn miss(k: *mut Kernel, r: *mut Rec) -> bool {
+    let k = the_kernel(k);
+    let key = key_of(&*r);
+    let now = again(key);
+    if now {
+        program(k, key, (*r).a, (*r).b);
+    }
+    now
+}
+/// The terms hold, and more is left (`left`).
+#[inline(never)]
+unsafe extern "C" fn settled(k: *mut Kernel, r: *mut Rec, why: u64) {
+    let k = the_kernel(k);
+    let (f, x) = ((*r).a, (*r).b);
+    if left(k, why, key_of(&*r), f, x) {
+        (*r).flags |= F_ARG | nd(f).flags & nd(x).flags & F_CLEAN
+    }
+}
+/// Called once, when the tables are there: the machine code goes through nodes before any program is made.
+pub fn open() {
+    st();
+}
 /// n is clean, and its type is a sort in every context and for all levels: it may stand as the type of a binder.
 #[inline(always)]
 fn is_type(n: u32) -> bool {
@@ -87,41 +127,17 @@ impl Kernel {
     /// The machine code goes through the nodes and does what is frequent; what it stops at is done here, and it goes
     /// on.
     pub fn pair_block(&mut self, first: u32, last: u32) {
+        if cfg!(audit) && last != self.facts.done {
+            limit("AUDIT: pair: a block that does not end where the lines that have begun do")
+        }
+        unsafe { code::BEGUN = last }
+        #[cfg(audit)]
+        unsafe {
+            audit::map_engine_below(self.ex.neng)
+        }
         #[cfg(audit)]
         let by_plain = if asks!(self) { self.pair_block_plain(first, last) } else { vec![] };
-        let mut n = first;
-        while n < last {
-            let r = unsafe { run::lke_pair_block(rec(last), (n as i64 - last as i64) * (32 / NU as i64)) };
-            let why = r.at as u64 & 7;
-            if why == run::END {
-                break;
-            }
-            n = (last as i64 + (r.at >> 5) * NU as i64) as u32;
-            match why {
-                run::REST => {
-                    let yes = unsafe {
-                        finish(self, (r.rest >> 32) as *const u32, (r.rest & 0xffff_fffc) as *mut u32, r.rest & 1 != 0)
-                    };
-                    if yes {
-                        set_arg(n);
-                        if nd(nd(n).a).flags & nd(nd(n).b).flags & F_CLEAN != 0 {
-                            set_clean(n)
-                        }
-                    }
-                }
-                run::MISS => {
-                    // its program is made; the machine code meets the node again and finds it
-                    let r = nd(n);
-                    let key = (nd(nd(r.a).c).a as u64) << 32 | nd(r.b).c as u64;
-                    if unsafe { again(key) } {
-                        unsafe { program(self, key, r.a, r.b) };
-                        continue;
-                    }
-                }
-                _ => self.pair_node(n),
-            }
-            n += NU;
-        }
+        unsafe { run::lke_pair_block(rec(last), (first as i64 - last as i64) * (32 / NU as i64), self) };
         #[cfg(audit)]
         for (n, f) in ids(first, last).zip(by_plain) {
             let r = nd(n);
@@ -276,7 +292,7 @@ impl Kernel {
         }
         // td != 0: the type of f is a manifest Pi
         let a = nd(nd(r.a).c).a;
-        let yes = unsafe { settle::<false>(self, (a as u64) << 32 | b as u64, r.a, r.b, std::ptr::null()) };
+        let yes = unsafe { settle(self, (a as u64) << 32 | b as u64, r.a, r.b) };
         if COUNT {
             s.st.settled += yes as u64
         }
@@ -316,8 +332,7 @@ impl Kernel {
         {
             let key = (a as u64) << 32 | (t | dom::CONTEXT) as u64;
             if asks!(self) || self.audit_mine(key) {
-                let dom = self.pair_dom(cell);
-                let q = audit::Ask { f: r.a, x: i, dom };
+                let q = audit::Ask { f: r.a, x: i, dom: t };
                 // the judge's wrong questions go through `audit_run`: it must ask what is asked here
                 if self.audit_run(key, q) != yes {
                     limit("AUDIT: pair: the walk and the audit ask differently about a variable")
@@ -337,11 +352,9 @@ impl Kernel {
     pub fn pair_report(&self) {
         if std::env::var_os("LKE_PAIR").is_some() {
             eprintln!(
-                "pair: {:?} words {} shapes {} domains {}",
+                "pair: {:?} words {}",
                 st().st,
-                st().clen,
-                doms().shapes.len(),
-                doms().doms.len()
+                st().clen
             );
             #[cfg(audit)]
             {
@@ -350,7 +363,8 @@ impl Kernel {
                     "audit: moved: places {}, both sides moved {}, asked {} yes {}, wrong questions {} yes {}",
                     c.placed, c.both, c.more, c.more_yes, c.moved, c.moved_yes
                 );
-                eprintln!("audit: judged {}; by the machine code alone {}; crossed {} yes {}; tweaked {} yes {}; mixed {} yes {}; fuzzed {} yes {}; twisted {} yes {}", c.judged, c.alone, c.crossed, c.crossed_yes, c.tweaked, c.tweaked_yes, c.mixed, c.mixed_yes, c.fuzzed, c.fuzzed_yes, c.twisted, c.twisted_yes)
+                eprintln!("audit: judged {}; by the machine code alone {}; crossed {} yes {}; tweaked {} yes {}; mixed {} yes {}; fuzzed {} yes {}; twisted {} yes {}", c.judged, c.alone, c.crossed, c.crossed_yes, c.tweaked, c.tweaked_yes, c.mixed, c.mixed_yes, c.fuzzed, c.fuzzed_yes, c.twisted, c.twisted_yes);
+                eprintln!("audit: programs by hand: the same answer {}, the run says no and by hand yes {}, not known by hand {}", c.by_hand, c.by_hand_more, c.by_hand_open)
             }
         }
     }

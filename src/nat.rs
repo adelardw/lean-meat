@@ -1,7 +1,22 @@
 // Natural numbers of any size.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Nat {
     limbs: Vec<u64>, // little endian, no leading zero limb; empty = 0
+}
+/// For tables only: a long number gives its length, its ends and one limb in sixteen. Equal numbers give the same, and
+/// whoever finds an entry by it compares all limbs (`Eq`).
+impl std::hash::Hash for Nat {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        let l = &self.limbs[..];
+        h.write_usize(l.len());
+        if l.len() <= 32 {
+            l.iter().for_each(|&x| h.write_u64(x))
+        } else {
+            let (first, rest) = l.split_at(8);
+            let (middle, last) = rest.split_at(rest.len() - 8);
+            first.iter().chain(last).chain(middle.iter().step_by(16)).for_each(|&x| h.write_u64(x))
+        }
+    }
 }
 
 const KARATSUBA_THRESHOLD: usize = 64;
@@ -1281,6 +1296,13 @@ fn to_dec_rec(n: &Nat, powers: &mut Vec<Nat>) -> String {
 }
 
 impl Nat {
+    /// All words but one are 0, at most: a product with it takes one pass.
+    pub fn one_word(&self) -> bool {
+        self.limbs.is_empty() || nz_info(&self.limbs).0 == 1
+    }
+    pub fn power_of_two(&self) -> bool {
+        is_pow2_slice(&self.limbs).is_some()
+    }
     pub fn limb_count(&self) -> usize {
         self.limbs.len()
     }

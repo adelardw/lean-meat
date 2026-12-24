@@ -1,5 +1,5 @@
-//! The walk's own comparison of closures: "yes" or "I do not know" (ARCHITECTURE 5.4). It opens variables, `let` and
-//! beta, never a constant. The judge of it, in the audit build only, is walk_audit.rs.
+//! The walk's own comparison of closures: "yes" or "I do not know". It opens variables,
+//! `let` and beta, never a constant. The judge of it, in the audit build only, is walk_audit.rs.
 //!
 //! Local binders: when both sides have passed the same binder its variable is position `top` of the context, one more
 //! than anything in use. `Cl::k` counts the binders passed since the closure's environment was made, so a loose index i
@@ -19,6 +19,8 @@ const PAIRS: u32 = if cfg!(tiny) { 200 } else { 4000 };
 /// After so many pairs a comparison remembers the pairs of large spines (`WORK`) it has met.
 const REMEMBER: u32 = if cfg!(any(tiny, narrow, audit, flow_attack, flow_small)) { 1 } else { 2 };
 const WORK: u8 = if cfg!(tiny) { 0 } else { 4 };
+/// The last number of binders passed on one side, and of all open: there the comparison is handed over.
+const LOCALS: u32 = if cfg!(tiny) { 100 } else { u32::MAX };
 /// Sizes of the two memos, as powers of two. `--cfg tiny`: entries push each other out all the time.
 const MEMO_BITS: u32 = if cfg!(tiny) { 3 } else { 12 };
 const SEEN_BITS: u32 = if cfg!(tiny) { 3 } else { 18 };
@@ -54,6 +56,8 @@ pub struct Walk {
     pub seen: [[u64; 2]; SEEN],
     pub found: [[u64; 2]; STACK],
     pub nf: usize,
+    /// The spine whose arguments are compared, or 0.
+    below: Cl,
     pub count: [u64; 16],
     /// `REMEMBER` in the audit build, which tries others
     #[cfg(audit)]
@@ -72,6 +76,7 @@ static mut WALK: Walk = Walk {
     seen: [[0; 2]; SEEN],
     found: [[0; 2]; STACK],
     nf: 0,
+    below: Cl { n: 0, e: 0, k: 0 },
     count: [0; 16],
     #[cfg(audit)]
     remember: REMEMBER,
@@ -147,12 +152,12 @@ impl Walk {
     /// The memo of pairs is empty.
     #[inline(always)]
     fn forget(&mut self) {
-        self.round = self.round.wrapping_add(1);
+        self.round = self.round.wrapping_add(1) & LAST_ROUND;
         if self.round <= 1 {
             self.begin()
         }
     }
-    /// The first round, of the run or after 2^32 others.
+    /// The first round, of the run or after `LAST_ROUND` others.
     #[cold]
     fn begin(&mut self) {
         self.memo = [[0; 4]; MEMO];
@@ -163,6 +168,8 @@ impl Kernel {
     /// True: x and y, closures of the present context, are equal, provided both are well typed. False says nothing. The
     /// caller releases the environments.
     pub(crate) fn walk_eq(&mut self, x: Cl, y: Cl) -> bool {
+        #[cfg(audit)]
+        self.both_ways(x, y);
         let w = w();
         w.pairs = 0;
         w.sp = 0;
@@ -170,14 +177,19 @@ impl Kernel {
         w.forget();
         #[cfg(not(flow_audit))]
         let ok = self.flow_eq(x, y) && !self.cl.full;
+        #[cfg(flow_trace)]
+        trace_end(ok);
         #[cfg(flow_audit)]
         let ok = {
             let Some(at) = pack(x.k, y.k, self.cl.chain.len() as u32) else { return false };
+            w.below = cl(0, 0);
             let old = self.meet(word(x), word(y), at) && self.drain(0) && !self.cl.full;
             let (p, nf, found) = (w.pairs, w.nf, w.found[..if old { w.nf } else { 0 }].to_vec());
             (w.pairs, w.nf) = (0, 0);
             w.forget();
+            unsafe { flow::NO_SHAPES = true }
             let new = self.flow_eq(x, y);
+            unsafe { flow::NO_SHAPES = false }
             w.count[0] += 1;
             w.count[1] += old as u64;
             w.count[2] += p as u64;
@@ -192,9 +204,23 @@ impl Kernel {
                 }
             }
             if w.count[0] % 200_000 == 0 || w.count[0].is_power_of_two() && w.count[0] < 65 {
-                eprintln!("FLOW comparisons {} yes {} pairs old {} new {}; same answer, other count {}; other answer {}; slots read as the plain version reads them {}, environments looked through {}", w.count[0], w.count[1], w.count[2], w.count[3], w.count[4], w.count[5], unsafe { flow::ASKED[0] }, unsafe { flow::ASKED[1] })
+                eprintln!("FLOW comparisons {} yes {} pairs old {} new {}; same answer, other count {}; other answer {}; slots read as the plain version reads them {}, environments looked through {}; with the numbers of shapes: pairs {}, more pairs than without {}, yes for a no within the limit {}, no for a yes {}", w.count[0], w.count[1], w.count[2], w.count[3], w.count[4], w.count[5], unsafe { flow::ASKED[0] }, unsafe { flow::ASKED[1] }, w.count[6], w.count[7], w.count[8], w.count[9])
             }
-            old
+            // again as the program does it, with the numbers of shapes: what they leave out holds, so a yes stays a yes
+            let without = w.pairs;
+            (w.pairs, w.nf) = (0, 0);
+            w.forget();
+            let shaped = self.flow_eq(x, y) && !self.cl.full;
+            w.count[6] += w.pairs as u64;
+            if without <= PAIRS {
+                w.count[7] += (w.pairs > without) as u64;
+                w.count[8] += (shaped && !old) as u64;
+                if old && !shaped {
+                    w.count[9] += 1;
+                    eprintln!("FLOW shapes: no for a yes, pairs {without} and {}: {x:?} {y:?}", w.pairs)
+                }
+            }
+            shaped
         };
         if ok || flow::broken("kept_early") {
             for i in 0..w.nf {
@@ -208,7 +234,8 @@ impl Kernel {
     /// node.
     #[inline(always)]
     pub(crate) fn core(&mut self, x: Cl) -> Cl {
-        self.core_at(x, self.cl.chain.len() as u32)
+        let (w, k) = self.core_at(word(x), x.k, self.cl.chain.len() as u32);
+        clo(w, k as u32)
     }
 
     /// Variables looked up: never at a BVAR. A variable of the context is `n = 0, e = position`.
@@ -235,73 +262,173 @@ impl Kernel {
             self.flat_slow(x, top)
         }
     }
+    #[cold]
     #[inline(never)]
     fn flat_slow(&mut self, x: Cl, top: u32) -> Cl {
         let o = *env(x.e);
         let (e, off) = self.cl.new_env(o.len + x.k, o.ls);
-        unsafe { std::ptr::copy(slot(o.off) as *const [u32; 2], slot(off), o.len as usize) }
+        copy_slots(o.off, off, o.len);
         for j in 0..x.k {
             *slot(off + o.len + j) = [0, top - x.k + j]
         }
         cl(x.n, e)
     }
-    fn core_at(&mut self, mut x: Cl, top: u32) -> Cl {
+    /// `core_at` in registers: the closure as (word, k), the result as (word, k) in rax and rdx. The common way is a
+    /// variable whose slot is a lambda, one argument; the rest is cold.
+    #[inline(never)]
+    fn core_at(&mut self, word: u64, mut k: u32, top: u32) -> (u64, u64) {
+        let mut n = word as u32;
+        let mut e = over(word);
         loop {
-            x = Self::look(x, top);
-            if x.n == 0 {
-                return x;
+            // look: variables looked up; never at a BVAR
+            let mut r = nd(n);
+            let mut tag = r.tag;
+            if tag == BVAR {
+                loop {
+                    let a = r.a;
+                    if a < k {
+                        return (((top - 1 - a) as u64) << 32, 0);
+                    }
+                    let [n2, e2] = entry(e, a - k);
+                    n = n2;
+                    e = e2;
+                    k = 0;
+                    r = nd(n);
+                    tag = r.tag;
+                    if tag != BVAR {
+                        break;
+                    }
+                }
             }
-            let r = nd(x.n);
-            if r.tag == APP {
-                let h = nd(r.head);
-                if h.tag == CONST {
-                    return x;
+            if n == 0 {
+                return (((e as u64) << 32), k as u64);
+            }
+            if tag == APP {
+                let head = r.head;
+                let mut q = nd(head);
+                let mut qtag = q.tag;
+                if qtag == CONST {
+                    return (n as u64 | ((e as u64) << 32), k as u64);
                 }
-                let mut f = Self::look(Cl { n: r.head, ..x }, top);
-                if f.n == 0 {
-                    return x;
+                let mut fn_ = head;
+                let mut fe = e;
+                let mut fk = k;
+                if k == 0 {
+                    while qtag == BVAR {
+                        let [n2, e2] = entry(fe, q.a);
+                        fn_ = n2;
+                        fe = e2;
+                        q = nd(fn_);
+                        qtag = q.tag;
+                    }
+                } else {
+                    while qtag == BVAR {
+                        let a = q.a;
+                        if a < fk {
+                            // a binder of the comparison: nothing to open
+                            fn_ = 0;
+                            fe = top - 1 - a;
+                            fk = 0;
+                            break;
+                        }
+                        let [n2, e2] = entry(fe, a - fk);
+                        fn_ = n2;
+                        fe = e2;
+                        fk = 0;
+                        q = nd(fn_);
+                        qtag = q.tag;
+                    }
                 }
-                if nd(f.n).tag == APP || nd(f.n).tag == LET {
-                    f = self.core_at(f, top)
+                if fn_ == 0 {
+                    return (n as u64 | ((e as u64) << 32), k as u64);
                 }
-                if nd(f.n).tag != LAM {
-                    return x;
+                if qtag != LAM {
+                    if qtag != APP && qtag != LET {
+                        return (n as u64 | ((e as u64) << 32), k as u64);
+                    }
+                    crate::tables::deep();
+                    let (w2, k2) = self.core_at(fn_ as u64 | ((fe as u64) << 32), fk, top);
+                    fn_ = w2 as u32;
+                    fe = over(w2);
+                    fk = k2 as u32;
+                    if nd(fn_).tag != LAM {
+                        return (n as u64 | ((e as u64) << 32), k as u64);
+                    }
                 }
-                match self.beta_clo(x, f, top) {
-                    Some(y) => x = y,
-                    None => return x,
+                // beta_clo: the lambda is open; one argument is the common way
+                if r.nargs == 1 {
+                    // flatten what has passed binders, the lambda first as `beta_clo` does
+                    if fk != 0 {
+                        let f = self.flat_slow(Cl { n: fn_, e: fe, k: fk }, top);
+                        fe = f.e;
+                    }
+                    let mut ae = e;
+                    if k != 0 {
+                        let a = self.flat_slow(Cl { n, e, k }, top);
+                        ae = a.e;
+                    }
+                    let b = nd(fn_).b;
+                    let o = *env(fe);
+                    let (ne, off) = self.cl.new_env(o.len + 1, o.ls);
+                    copy_slots(o.off, off, o.len);
+                    let (vn, ve) = look0(r.b, ae);
+                    *slot(off + o.len) = [vn, ve];
+                    n = b;
+                    e = ne;
+                    k = 0;
+                    continue;
                 }
-            } else if r.tag == LET {
-                let f = self.flat(x, top);
-                x = cl(r.c, self.extend(f.e, [r.b, f.e]));
+                match self.beta_slow(n, e, k, fn_, fe, fk, top) {
+                    Some((w2, k2)) => {
+                        n = w2 as u32;
+                        e = over(w2);
+                        k = k2 as u32;
+                    }
+                    None => return (n as u64 | ((e as u64) << 32), k as u64),
+                }
+            } else if tag == LET {
+                let (w2, k2) = self.core_let(n, e, k, top);
+                n = w2 as u32;
+                e = over(w2);
+                k = k2 as u32;
             } else {
-                return x;
+                return (n as u64 | ((e as u64) << 32), k as u64);
             }
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn core_let(&mut self, n: u32, e: u32, k: u32, top: u32) -> (u64, u64) {
+        let r = nd(n);
+        let f = self.flat(Cl { n, e, k }, top);
+        let c = cl(r.c, self.extend(f.e, [r.b, f.e]));
+        (word(c), 0)
+    }
     /// x is an application whose head is the lambda f. None: more arguments than lambdas.
-    fn beta_clo(&mut self, x: Cl, f: Cl, top: u32) -> Option<Cl> {
-        let n = nargs(x.n) as u32;
-        let mut b = f.n;
-        for _ in 0..n {
+    #[cold]
+    #[inline(never)]
+    fn beta_slow(&mut self, n: u32, e: u32, k: u32, fn_: u32, fe: u32, fk: u32, top: u32) -> Option<(u64, u64)> {
+        let argc = nargs(n) as u32;
+        let mut b = fn_;
+        for _ in 0..argc {
             if nd(b).tag != LAM {
                 return None;
             }
             b = nd(b).b;
         }
-        let f = self.flat(f, top);
-        let a = self.flat(x, top);
+        let f = self.flat(Cl { n: fn_, e: fe, k: fk }, top);
+        let a = self.flat(Cl { n, e, k }, top);
         let o = *env(f.e);
-        let (e, off) = self.cl.new_env(o.len + n, o.ls);
-        unsafe { std::ptr::copy(slot(o.off) as *const [u32; 2], slot(off), o.len as usize) }
-        let mut m = x.n;
-        for i in (0..n).rev() {
+        let (ne, off) = self.cl.new_env(o.len + argc, o.ls);
+        copy_slots(o.off, off, o.len);
+        let mut m = n;
+        for i in (0..argc).rev() {
             let r = nd(m);
             let v = Self::look(cl(r.b, a.e), top);
             *slot(off + o.len + i) = [v.n, v.e];
             m = r.a;
         }
-        Some(cl(b, e))
+        Some((b as u64 | ((ne as u64) << 32), 0))
     }
 
     #[inline(always)]
@@ -358,8 +485,9 @@ impl Kernel {
         }
         // argument i is a proof whatever the levels are: equal, because the arguments before it are (conditions 15 to
         // 17)
-        let proofs = self.proofs(hf.a) << (64 - r.nargs);
-        self.wait(x, r, y, q, at, proofs)
+        let n = r.nargs as usize;
+        let Some(m) = self.rec_first(hf.a, n, clo(x, kx(at)), clo(y, ky(at))) else { return false };
+        self.wait(x, r, y, q, at, m << (64 - r.nargs))
     }
     /// `meet` for all other forms; variables are looked up.
     #[inline(never)]
@@ -368,20 +496,26 @@ impl Kernel {
             let (mut r, mut q) = (nd(x as u32), nd(y as u32));
             // a head that is no constant, or a `let`: opened first
             if r.tag == LET || r.tag == APP && nd(r.head).tag != CONST {
-                let c = self.core_at(clo(x, kx(at)), top(at));
+                let (cw, ck) = self.core_at(x, kx(at), top(at));
+                if cw != x && self.below(w().below, clo(x, kx(at))) {
+                    return false;
+                }
                 #[cfg(audit)]
-                asked::that(c.k == 0 || c.k == kx(at), "`core_at` gives another number of binders");
-                (x, r) = (word(c), nd(c.n));
-                if c.k == 0 {
+                asked::that(ck == 0 || ck == kx(at) as u64, "`core_at` gives another number of binders");
+                (x, r) = (cw, nd(cw as u32));
+                if ck == 0 {
                     at &= !KX
                 }
             }
             if q.tag == LET || q.tag == APP && nd(q.head).tag != CONST {
-                let c = self.core_at(clo(y, ky(at)), top(at));
+                let (cw, ck) = self.core_at(y, ky(at), top(at));
+                if cw != y && self.below(w().below, clo(y, ky(at))) {
+                    return false;
+                }
                 #[cfg(audit)]
-                asked::that(c.k == 0 || c.k == ky(at), "`core_at` gives another number of binders");
-                (y, q) = (word(c), nd(c.n));
-                if c.k == 0 {
+                asked::that(ck == 0 || ck == ky(at) as u64, "`core_at` gives another number of binders");
+                (y, q) = (cw, nd(cw as u32));
+                if ck == 0 {
                     at &= !KY
                 }
             }
@@ -409,8 +543,9 @@ impl Kernel {
                         if hf.a != hg.a || !self.same_list(hf.b, env(f.e).ls, hg.b, env(g.e).ls) {
                             return false;
                         }
+                        let Some(m) = self.rec_first(hf.a, n, clo(x, kx(at)), clo(y, ky(at))) else { return false };
                         if n <= 64 {
-                            proofs = self.proofs(hf.a) << (64 - n)
+                            proofs = m << (64 - n)
                         }
                     } else if hf.tag == NIL {
                         if f != g {
@@ -474,11 +609,13 @@ impl Kernel {
         while w.sp > base {
             w.sp -= 1;
             let [x, y, at, proofs] = unsafe { *w.todo.get_unchecked(w.sp) };
+            let outer = std::mem::replace(&mut w.below, clo(x, kx(at)));
             let ok = if at & (KX | KY) == 0 {
                 self.spines::<true>(x, y, at, proofs)
             } else {
                 self.spines::<false>(x, y, at, proofs)
             };
+            w.below = outer;
             if !ok {
                 return false;
             }
@@ -572,25 +709,98 @@ impl Kernel {
     fn same_slots(&mut self, x: u64, y: u64, at: u64, mut m: u64) -> bool {
         let w = w();
         let (base, nf) = (w.sp, w.nf);
+        let outer = std::mem::replace(&mut w.below, clo(x, kx(at)));
         while m != 0 {
             let i = m.trailing_zeros();
             m &= m - 1;
             let (a, b) = (var_x(x, at, i), var_y(y, at, i));
             if a != b && !(self.meet(a, b, at & !(KX | KY)) && self.drain(base)) {
-                (w.sp, w.nf) = (base, nf);
+                (w.sp, w.nf, w.below) = (base, nf, outer);
                 w.forget();
                 return false;
             }
         }
+        w.below = outer;
         true
     }
+    /// A step was made at x, below a spine (`above`; 0: below none). A number that Lean's kernel refuses may stand above
+    /// it, and that the two sides are equal then does not settle what it says: it computes terms without a variable of
+    /// the context, so x has none. Below recursors `rec_first` has asked before.
+    #[inline(never)]
+    fn below(&self, above: Cl, x: Cl) -> bool {
+        above.n != 0 && !self.cl_open(x, 3, false)
+    }
+    /// The proofs among the n arguments of the constant c, at the head of x and y. None: c is a recursor, and what it takes
+    /// apart is still to be reduced. Lean's kernel does that first, whatever stands in the other arguments, and may
+    /// refuse a number there: the engine is asked.
     #[inline(always)]
-    fn proofs(&mut self, c: NameId) -> u64 {
-        let i = inf(c);
-        if i.seen & S_TELE != 0 {
-            i.pmask
-        } else {
-            self.tele(c).pmask
+    fn rec_first(&mut self, c: NameId, n: usize, x: Cl, y: Cl) -> Option<u64> {
+        let i = self.tele(c);
+        if i.kind == K_REC && (self.takes_apart(i, x, n) || self.takes_apart(i, y, n)) {
+            return None;
+        }
+        Some(i.pmask)
+    }
+    /// x has the recursor i at its head and n arguments in all, the last ones in its own node: is what the recursor takes
+    /// apart still to be reduced? Not so for a constructor, a literal, a variable or a constant without a value.
+    #[inline(never)]
+    pub(crate) fn takes_apart(&self, i: &Info, x: Cl, n: usize) -> bool {
+        let at = i.np as usize + i.nm as usize + i.ni as usize;
+        if n <= at {
+            return false;
+        }
+        let behind = n - 1 - at;
+        if behind >= nargs(x.n) {
+            return true;
+        }
+        let mut s = x.n;
+        for _ in 0..behind {
+            s = nd(s).a
+        }
+        let mut m = Cl { n: nd(s).b, ..x };
+        while nd(m.n).tag == BVAR && nd(m.n).a >= m.k {
+            m = self.e_look(m.n, m.e, m.k)
+        }
+        let h = nd(nd(m.n).head);
+        match h.tag {
+            CONST => matches!(inf(h.a).kind, K_DEF | K_REC) || inf(h.a).computed(),
+            LAM => nd(m.n).tag == APP,
+            LET | PROJ => true,
+            // a variable that stands for a function
+            BVAR => h.a >= m.k && self.e_look(nd(m.n).head, m.e, m.k).n != 0,
+            _ => false,
+        }
+    }
+    /// At the head of n stands an operation on numbers, or an abbreviation, and n is a number or a boolean: Lean's
+    /// kernel computes such a term before it looks at the arguments, and there it may refuse a number. So a step in an
+    /// argument is no yes here: the engine is asked.
+    #[inline(never)]
+    pub(crate) fn computes(&self, n: u32) -> bool {
+        let h = nd(nd(n).head);
+        if h.tag != CONST {
+            return false;
+        }
+        let i = inf(h.a);
+        i.op != 0 || i.computed() && {
+            // the type of n, if it stands at the end of the constant's type or is one of the arguments
+            let (mut t, mut k) = (nd(i.ty), 0);
+            while t.tag == PI {
+                (t, k) = (nd(t.b), k + 1)
+            }
+            if t.tag != CONST && t.tag != BVAR {
+                inf_mut(h.a).seen |= S_OTHER;
+                return false;
+            }
+            let have = nargs(n) as u32;
+            if t.tag == BVAR && t.a < k && k - 1 - t.a < have {
+                let mut m = n;
+                for _ in k - t.a..have {
+                    m = nd(m).a
+                }
+                t = nd(nd(m).b)
+            }
+            let (nat, tru) = (nd(self.en.k.nat), nd(self.en.k.tru));
+            t.tag == CONST && (nat.tag == CONST && t.a == nat.a || tru.tag == CONST && t.a == inf(tru.a).ind)
         }
     }
     /// What stands at the head of an application, and how many arguments it has in all. The head is opened before
@@ -616,6 +826,19 @@ impl Kernel {
     }
 }
 
+/// Variables looked up with k = 0: never at a BVAR.
+#[inline(always)]
+fn look0(mut n: u32, mut e: u32) -> (u32, u32) {
+    loop {
+        let r = nd(n);
+        if r.tag != BVAR {
+            return (n, e);
+        }
+        let [n2, e2] = entry(e, r.a);
+        n = n2;
+        e = e2;
+    }
+}
 // a closure without its k in one word: the node below, the environment above; a slot of an environment is the same word
 #[inline(always)]
 fn word(x: Cl) -> u64 {
@@ -723,13 +946,18 @@ fn look_y(mut y: u64, mut at: u64) -> (u64, u64) {
         at &= !KY;
     }
 }
+/// Where a pair of closures stands in `Walk::memo`.
+#[inline(always)]
+fn memo_place(x: u64, y: u64) -> usize {
+    use std::arch::x86_64::_mm_crc32_u64;
+    unsafe { _mm_crc32_u64(_mm_crc32_u64(0, x), y) as usize & (MEMO - 1) }
+}
 /// Was this pair of spines met before, in this comparison under the same binders or anywhere in this run (`known`)? If
 /// not it counts as met now.
 #[inline(never)]
 fn met(x: u64, r: &Rec, y: u64, q: &Rec, at: u64) -> bool {
     let w = w();
-    let h = (x ^ y.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - MEMO_BITS);
-    let m = &mut w.memo[h as usize];
+    let m = &mut w.memo[memo_place(x, y)];
     let key = [x, y, at, w.round as u64];
     if *m == key {
         return true;
@@ -850,5 +1078,28 @@ mod asked {
                 && kx(at).max(ky(at)) <= top(at),
             "a counter of binders is full",
         );
+    }
+}
+/// A comparison is over. The trace is printed when the program ends.
+#[cfg(flow_trace)]
+fn trace_end(ok: bool) {
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn print() {
+        eprintln!("trace {:08x} comparisons {} pairs {} yes {}", flow::traced(), w().count[0], w().count[1], w().count[2])
+    }
+    let w = w();
+    if w.count[0] == 0 {
+        unsafe { atexit(print) };
+    }
+    w.count[0] += 1;
+    w.count[1] += w.pairs as u64;
+    w.count[2] += ok as u64;
+    flow::trace(&[ok as u64, w.pairs as u64, w.nf as u64]);
+    if ok {
+        for i in 0..w.nf {
+            flow::trace(&w.found[i])
+        }
     }
 }

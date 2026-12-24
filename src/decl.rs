@@ -116,22 +116,18 @@ impl Kernel {
 
     /// No name twice.
     pub fn check_uparams(&mut self, uparams: &[NameId]) -> R<()> {
-        let twice = if uparams.len() <= 16 {
-            (1..uparams.len()).any(|i| uparams[..i].contains(&uparams[i]))
-        } else {
-            let mut seen: IdSet<NameId> = IdSet::default();
-            !uparams.iter().all(|&u| seen.insert(u))
-        };
-        if twice {
-            reject("duplicate universe level parameter")
-        } else {
+        if crate::level::distinct(uparams) {
             Ok(())
+        } else {
+            reject("duplicate universe level parameter")
         }
     }
 
     /// What every declaration needs before its value: a new name, distinct level parameters, a statement that is a
     /// type. The answer: the interned parameters and the level of the statement's sort.
     fn statement(&mut self, name: NameId, uparams: &[NameId], ty: ExprId) -> R<(u32, LevelId)> {
+        #[cfg(audit)]
+        crate::engine::audit_count::begin(name, &self.nm);
         if self.env.get(name).is_some() {
             return reject("a name is declared twice");
         }
@@ -166,6 +162,8 @@ impl Kernel {
     /// The four constants of quotients, in the order type, mk, lift, ind, each exactly as Lean defines it (name, level
     /// parameters, type). `Eq` must be declared as in Lean before `Quot.lift`. Everything else is rejected.
     pub fn add_quot(&mut self, name: NameId, uparams: Vec<NameId>, ty: ExprId, kind: QuotKind) -> R<()> {
+        #[cfg(audit)]
+        crate::engine::audit_count::begin(name, &self.nm);
         let q = self.nm.dotted("Quot");
         let qmk = self.nm.dotted("Quot.mk");
         let qlift = self.nm.dotted("Quot.lift");
@@ -190,7 +188,13 @@ impl Kernel {
             return reject("quotient declaration has the wrong number of universe levels");
         }
         self.check_uparams(&uparams)?;
+        // Lean has the four constants of its own and compares: these names are part of them
+        let called = [self.nm.dotted("u"), self.nm.dotted("v")];
+        if uparams != called[..want] {
+            return reject("quotient declaration has other names for its universe levels");
+        }
         self.check_closed_and_known(ty, &uparams)?;
+        let mut early = false;
         let is_kind = |k: &Kind, want: QuotKind| matches!(k, Kind::Quot(qk) if *qk == want);
         match kind {
             QuotKind::Type => {}
@@ -220,6 +224,7 @@ impl Kernel {
                 }
                 match self.env.get(qlift).map(|d| &d.kind) {
                     Some(k) if is_kind(k, QuotKind::Lift) => {}
+                    None => early = true,
                     _ => return reject("Quot.ind requires a genuine quot Quot.lift"),
                 }
             }
@@ -237,6 +242,9 @@ impl Kernel {
         }
         let tt = self.infer(ty, true)?;
         self.ensure_sort(tt)?;
+        if early {
+            return decline("Quot.ind in front of Quot.lift");
+        }
         self.add_decl(Decl { name, uparams, ty, kind: Kind::Quot(kind) })
     }
 
@@ -363,10 +371,11 @@ impl Kernel {
         }
     }
 
-    /// `Eq` must be the genuine inductive type before `Quot.lift` is accepted.
+    /// `Eq` must be the genuine inductive type before `Quot.lift` is accepted. Lean asks its type and the type of its
+    /// one constructor and no more, so an `Eq` with its parameters as indices, with another name for the constructor or in
+    /// a block with another type passes there. No export that we know has one: no answer.
     fn check_genuine_eq(&mut self) -> R<()> {
         let eq = self.nm.dotted("Eq");
-        let refl = self.nm.dotted("Eq.refl");
         let rec = self.nm.dotted("Eq.rec");
         let (uparams, ty, ind) = match self.env.get(eq) {
             Some(d) => match &d.kind {
@@ -393,25 +402,9 @@ impl Kernel {
         if !self.same_term(ty, expected_ty) {
             return reject("Eq has not the genuine type");
         }
-        let flags = Flags {
-            is_rec: false,
-            is_impredicative: false,
-            is_k: true,
-            has_projections: false,
-            has_eta: false,
-            has_large_elim: true,
+        let &[refl] = &ind.ctors[..] else {
+            return reject("Eq has not one constructor");
         };
-        let flags_ok = ind.flags == flags;
-        if ind.num_params != 2
-            || ind.num_indices != 1
-            || ind.num_nested != 0
-            || ind.ctors != vec![refl]
-            || ind.all != vec![eq]
-            || !flags_ok
-            || ind.level != 0
-        {
-            return reject("Eq has not the genuine shape");
-        }
         let expected_refl = {
             let b1 = self.mk_bvar(1);
             let b0 = self.mk_bvar(0);
@@ -425,38 +418,49 @@ impl Kernel {
         let (refl_up, refl_ty, refl_ctor) = match self.env.get(refl) {
             Some(d) => match &d.kind {
                 Kind::Ctor(c) => (d.uparams.clone(), d.ty, c.clone()),
-                _ => return reject("Eq.refl is not a constructor"),
+                _ => return reject("the constructor of Eq is not a constructor"),
             },
-            None => return reject("Eq.refl is not declared"),
+            None => return reject("the constructor of Eq is not declared"),
         };
-        if refl_up != uparams
-            || !self.same_term(refl_ty, expected_refl)
-            || refl_ctor.induct != eq
-            || refl_ctor.cidx != 0
-            || refl_ctor.num_params != 2
-            || refl_ctor.num_fields != 0
-        {
-            return reject("Eq.refl has not the genuine shape");
+        if refl_up != uparams || !self.same_term(refl_ty, expected_refl) {
+            return reject("the constructor of Eq has not the genuine type");
         }
-        let rec_ok = match self.env.get(rec) {
-            Some(d) => match &d.kind {
-                Kind::Rec(r) => {
-                    r.major == eq
-                        && r.num_params == 2
-                        && r.num_indices == 1
-                        && r.num_motives == 1
-                        && r.num_minors == 1
-                        && r.k
-                        && r.rules.len() == 1
-                        && r.rules[0].ctor == refl
-                        && r.rules[0].num_fields == 0
-                }
-                _ => false,
-            },
-            None => false,
+        // Lean asks no more; what follows is asked for ourselves
+        let flags = Flags {
+            is_rec: false,
+            is_impredicative: false,
+            is_k: true,
+            has_projections: false,
+            has_eta: false,
+            has_large_elim: true,
         };
-        if !rec_ok {
-            return reject("Eq.rec has not the genuine shape");
+        let type_ok = ind.num_params == 2
+            && ind.num_indices == 1
+            && ind.num_nested == 0
+            && ind.all == [eq]
+            && ind.flags == flags
+            && ind.level == 0;
+        let refl_ok = refl == self.nm.dotted("Eq.refl")
+            && refl_ctor.induct == eq
+            && refl_ctor.cidx == 0
+            && refl_ctor.num_params == 2
+            && refl_ctor.num_fields == 0;
+        let rec_ok = match self.env.get(rec).map(|d| &d.kind) {
+            Some(Kind::Rec(r)) => {
+                r.major == eq
+                    && r.num_params == 2
+                    && r.num_indices == 1
+                    && r.num_motives == 1
+                    && r.num_minors == 1
+                    && r.k
+                    && r.rules.len() == 1
+                    && r.rules[0].ctor == refl
+                    && r.rules[0].num_fields == 0
+            }
+            _ => false,
+        };
+        if !(type_ok && refl_ok && rec_ok) {
+            return decline("Eq is declared otherwise than in Lean's library");
         }
         Ok(())
     }

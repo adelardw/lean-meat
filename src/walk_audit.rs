@@ -95,6 +95,8 @@ impl Kernel {
         }
         let m = self.mark();
         w().end = u32::MAX;
+        // any term that was read, in this context: its level parameters may be another declaration's
+        crate::level::KEEPS.set(true);
         for _ in 0..if j().each == 1 { 12 } else { 3 } {
             self.audit_release(m);
             let (t, len) = (id_of(1 + dice(self.ex.filed() as u32 - 1)), self.cl.chain.len() as u32);
@@ -149,6 +151,7 @@ impl Kernel {
         }
         self.audit_release(m);
         w().end = E0;
+        crate::level::KEEPS.set(false);
     }
     /// The judge's nodes go, and before them every pair of theirs that is kept.
     fn audit_release(&mut self, m: (u32, u32)) {
@@ -326,7 +329,11 @@ impl Kernel {
     fn audit_yes(&mut self, kind: usize, a: Cl, b: Cl) {
         match self.audit_equal(a, b) {
             Some(true) => {}
-            None => j().unjudged += 1,
+            None => {
+                j().unjudged += 1;
+                let what = format!("walk_eq, {}: too large to be written out", KINDS[kind]);
+                self.unjudged(&what, &Stop::Decline("too many steps".into()), FUEL as u64, &[])
+            }
             Some(false) => {
                 let mut fuel = FUEL;
                 let (p, q) = (self.build(a, &mut fuel), self.build(b, &mut fuel));

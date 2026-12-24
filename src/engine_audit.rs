@@ -57,6 +57,8 @@ pub struct Ask {
     pub count: [[u64; 6]; KINDS],
     /// questions dropped at a limit, or never asked because there was no room
     dropped: u64,
+    /// questions of the audit that met a number which Lean's kernel refuses: about made-up terms, about those of the file
+    pub long: [u64; 2],
     no_room: u64,
     shown: u32,
 }
@@ -94,6 +96,12 @@ impl Ask {
         }
         if self.dropped + self.no_room != 0 {
             eprintln!("ask: {} dropped at a limit, {} not asked: too many terms", self.dropped, self.no_room)
+        }
+        if self.long != [0; 2] {
+            eprintln!(
+                "audit: a number that Lean's kernel refuses was met by the plain rules alone in {} questions about made-up terms, {} about terms of the file",
+                self.long[0], self.long[1]
+            )
         }
     }
 }
@@ -189,23 +197,32 @@ impl Kernel {
         let (s, t, full) = (self.cl.stop, self.cl.etop, self.cl.full);
         let (d, st, ms, j) = (self.depth, self.steps, self.max_steps, self.en.judge);
         let (sp, stack) = (self.en.sp_min, self.max_stack);
+        let notes = self.en.passed.len();
         let here = sp_now();
         self.en.sp_min = sp.max(here.saturating_sub(STACK));
+        crate::engine_loop::loop_stack(self.en.sp_min);
         self.max_stack = stack.min(self.stack_base.saturating_sub(here) + STACK);
         self.en.ask.room = self.ex.neng + id_of(ROOM);
         MADE_UP.set(true);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        let keeps = crate::level::KEEPS.get();
+        let standing = self.standing();
+        let r = self.aside(|k| k.unfilled(|k| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(k)))));
         MADE_UP.set(false);
+        crate::level::KEEPS.set(keeps);
         if let Err(e) = r {
             // a panic of another kind is a bug
             if !e.is::<Dropped>() {
                 std::panic::resume_unwind(e)
             }
             self.en.ask.dropped += 1;
+            // dropped in the middle of a search for a field: its notes are nobody's (`e_begin` asks for that)
+            self.en.passed.truncate(notes);
+            standing(self)
         }
         (self.cl.stop, self.cl.etop, self.cl.full) = (s, t, full);
         (self.depth, self.steps, self.max_steps, self.en.judge) = (d, st, ms, j);
         (self.en.sp_min, self.max_stack) = (sp, stack);
+        crate::engine_loop::loop_stack(sp);
     }
     /// The plain rules about the terms ns, with few steps; None: no answer. Their new variables are numbered above
     /// every variable of the terms: a made-up term may hold one from another question, and a binder opened with that
@@ -215,7 +232,7 @@ impl Kernel {
         let d = self.depth;
         self.depth = ns.iter().fold(d.max(self.cl.chain.len() as u32), |m, &n| m.max(nd(n).cell as u32));
         self.max_steps = self.steps + STEPS;
-        let r = f(self);
+        let r = self.aside(f);
         self.en.judge = j;
         self.steps = steps;
         self.max_steps = max;
@@ -939,6 +956,10 @@ impl Kernel {
             }
             if kind != 6 {
                 let Some(w) = self.ask_other(v) else { return };
+                // a variable of an earlier question could be one that the engine opens in this one (`audit_door`)
+                if nd(w).cell as u32 > self.e_above() {
+                    return;
+                }
                 *slot(off + len - 1 - i) = [w, 0];
                 let Ok(z) = self.ask_force(Cl { n: x.n, e, k: 0 }) else { return };
                 if !self.ask_typed(z) {

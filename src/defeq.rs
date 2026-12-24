@@ -7,14 +7,14 @@ use crate::prelude::Op;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Out {
+pub(crate) enum Out {
     Yes,
     No,
     Exceeded,
 }
 
-#[derive(Clone, Copy)]
-struct Budget {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Budget {
     active: bool,
     limit: u64,
     spent: u64,
@@ -70,7 +70,12 @@ fn hint_rank(h: Hint) -> (u8, u32) {
     }
 }
 
-fn pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
+/// How the comparisons that stand have used their steps, and the pairs that eta has open.
+#[cfg(audit)]
+pub(crate) fn budget() -> (Budget, Vec<(ExprId, ExprId)>) {
+    (BUDGET.with(|c| c.get()), ACTIVE_ETA.with(|v| v.borrow().clone()))
+}
+pub(crate) fn pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
     if a <= b {
         (a, b)
     } else {
@@ -81,6 +86,17 @@ fn pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
 impl Kernel {
     pub fn clear_defeq_memos() {
         ACTIVE_ETA.with(|v| v.borrow_mut().clear());
+    }
+    /// How a comparison stands. What is given back puts it there again: a look (`look.rs`) leaves nothing behind, and the
+    /// audit drops a question of its own wherever it is, and then nobody has undone what was begun.
+    pub(crate) fn standing(&self) -> impl FnOnce(&mut Kernel) {
+        let (budget, pairs) = (BUDGET.with(|c| c.get()), ACTIVE_ETA.with(|v| v.borrow().len()));
+        let (quiet, in_order, clean) = (self.ex.quiet, self.ex.in_order, self.ex.clean);
+        move |k| {
+            BUDGET.with(|c| c.set(budget));
+            ACTIVE_ETA.with(|v| v.borrow_mut().truncate(pairs));
+            (k.ex.quiet, k.ex.in_order, k.ex.clean) = (quiet, in_order, clean)
+        }
     }
 
     fn budget_tick() -> bool {
@@ -129,6 +145,29 @@ impl Kernel {
 
     /// Both sides are well typed (and have the same type, except where the caller compares types or two proofs).
     pub fn def_eq(&mut self, a: ExprId, b: ExprId) -> R<bool> {
+        if self.ex.in_order || BUDGET.with(|c| c.get().depth) != 0 {
+            return self.def_eq_once(a, b);
+        }
+        let (unknown, refused) = (self.ex.unknown, self.ex.refused);
+        self.ex.clean = self.ex.refusals;
+        let r = self.def_eq_once(a, b);
+        if self.ex.refusals == self.ex.clean {
+            return r;
+        }
+        // The first number that Lean's kernel refuses. Whether it gets there hangs on the order in which definitions are
+        // opened, so the comparison ended there (`spoilt`), and it is asked again in Lean's order
+        (self.ex.unknown, self.ex.refused) = (unknown, refused);
+        self.c.clear();
+        self.ex.in_order = true;
+        let r = self.def_eq_once(a, b);
+        self.ex.in_order = false;
+        r
+    }
+    /// A number that Lean's kernel refuses was met: what is found from here on counts for nothing.
+    fn spoilt(&self) -> bool {
+        !self.ex.in_order && self.ex.refusals != self.ex.clean
+    }
+    fn def_eq_once(&mut self, a: ExprId, b: ExprId) -> R<bool> {
         // only for tests of the engine: it answers for the plain modules too
         #[cfg(engine_all)]
         if !self.en.judge {
@@ -194,7 +233,18 @@ impl Kernel {
             }
         }
     }
+    /// a and b were found equal before. In a look exactly this pair: Lean's kernel concludes nothing from two others.
+    fn known_eq(&mut self, a: ExprId, b: ExprId) -> bool {
+        if self.ex.look {
+            return self.c.asked.contains(&pair_key(a, b));
+        }
+        self.eq_find(a) == self.eq_find(b)
+    }
     fn yes(&mut self, a: ExprId, b: ExprId) -> Out {
+        if self.ex.look {
+            self.c.asked.insert(pair_key(a, b));
+            return Out::Yes;
+        }
         self.eq_union(a, b);
         Out::Yes
     }
@@ -267,15 +317,20 @@ impl Kernel {
         }
     }
 
-    fn compare_wrappers(&mut self, a: ExprId, b: ExprId) -> R<Out> {
-        let Some(wa) = self.wrappers(a) else {
+    pub(crate) fn compare_wrappers(&mut self, a: ExprId, b: ExprId) -> R<Out> {
+        let Some(mut wa) = self.wrappers(a) else {
             return Ok(Out::No);
         };
-        let Some(wb) = self.wrappers(b) else {
+        let Some(mut wb) = self.wrappers(b) else {
             return Ok(Out::No);
         };
         if wa.len() != wb.len() {
             return Ok(Out::No);
+        }
+        // Lean's kernel compares the last arguments first
+        if self.ex.in_order {
+            wa.reverse();
+            wb.reverse();
         }
         for (x, y) in wa.iter().zip(wb.iter()) {
             match (x, y) {
@@ -295,7 +350,46 @@ impl Kernel {
         Ok(Out::Yes)
     }
 
-    fn unfold_blocking(&mut self, e: ExprId) -> R<ExprId> {
+    /// Is the same recursor at the head of both?
+    fn same_recursor(&self, a: ExprId, b: ExprId) -> bool {
+        match (self.node(self.head(a)), self.node(self.head(b))) {
+            (Node::Const(m, _), Node::Const(n, _)) => m == n && self.is_recursor(m),
+            _ => false,
+        }
+    }
+    fn is_recursor(&self, n: NameId) -> bool {
+        matches!(
+            self.env.get(n).map(|d| &d.kind),
+            Some(Kind::Rec(_)) | Some(Kind::Quot(QuotKind::Lift)) | Some(Kind::Quot(QuotKind::Ind))
+        )
+    }
+    /// A recursor at the head: Lean's kernel reduces what it takes apart before it looks at the other side. (The same
+    /// recursor on both sides: the arguments are compared first here, but not when the question is asked in its order.)
+    pub(crate) fn recursor_first(&mut self, e: ExprId) -> R<ExprId> {
+        match self.node(self.head(e)) {
+            Node::Const(n, _) if self.is_recursor(n) => self.whnf_core_fast(e, false),
+            _ => Ok(e),
+        }
+    }
+    /// `compare_wrappers` where Lean's kernel opens the two before it looks at the arguments. With a number in them that it
+    /// refuses the comparison says nothing: all goes on in the order of Lean's kernel.
+    fn tried_wrappers(&mut self, a: ExprId, b: ExprId) -> R<Out> {
+        if let Some(r) = self.quietly(|k| k.compare_wrappers(a, b))? {
+            return Ok(r);
+        }
+        // the same field of two terms: here Lean's kernel compares the two terms first
+        match self.same_field(a, b) {
+            Some((x, y)) => self.def_eq_core(x, y),
+            None => Ok(Out::No),
+        }
+    }
+    pub(crate) fn same_field(&self, a: ExprId, b: ExprId) -> Option<(ExprId, ExprId)> {
+        match (self.node(a), self.node(b)) {
+            (Node::Proj(s, i, x), Node::Proj(t, j, y)) if s == t && i == j => Some((x, y)),
+            _ => None,
+        }
+    }
+    pub(crate) fn unfold_blocking(&mut self, e: ExprId) -> R<ExprId> {
         let h = self.head(e);
         match self.node(h) {
             Node::Const(..) => match self.unfold(e)? {
@@ -393,6 +487,137 @@ impl Kernel {
         }
     }
 
+    /// Two closed sides, where an operation is at the head of one: Lean's kernel computes both and goes on with the
+    /// numbers, whatever the arguments are. What the sides are then, and whether there was an operation.
+    fn compute_closed(&mut self, a: ExprId, b: ExprId) -> R<([ExprId; 2], bool)> {
+        let (mut sides, mut any) = ([a, b], false);
+        if self.ex.has_fvar(a) || self.ex.has_fvar(b) {
+            return Ok((sides, any));
+        }
+        for x in &mut sides {
+            if let Node::Const(n, _) = self.node(self.head(*x)) {
+                if self.pre.ops.contains_key(&n) {
+                    *x = self.reduce_native(*x)?.unwrap_or(*x);
+                    any = true;
+                }
+            }
+        }
+        Ok((sides, any))
+    }
+    /// Whether Lean's kernel compares the arguments of two such terms before it opens them: a definition with a height
+    /// stands at the head, and no field of it, and it has arguments.
+    fn arguments_first(&self, a: ExprId, hint: Hint) -> bool {
+        matches!(hint, Hint::Regular(_))
+            && matches!(self.node(a), Node::App(..))
+            && matches!(self.node(self.head(a)), Node::Const(..))
+    }
+    /// The rank of the definition that is opened next in e.
+    pub(crate) fn height(&self, e: ExprId) -> Option<(u8, u32)> {
+        self.blocking_def(e).map(|d| self.field_first(e, hint_rank(d.hint)))
+    }
+    /// The same definition with a height stands at the head of both, with the same levels and with arguments.
+    pub(crate) fn under_one_height(&mut self, a: ExprId, b: ExprId) -> bool {
+        match (self.blocking_def(a), self.blocking_def(b)) {
+            (Some(x), Some(y)) if x.name == y.name => {
+                (x.levels == y.levels || self.lv.eq_lists(x.levels, y.levels)) && self.arguments_first(a, x.hint) && self.arguments_first(b, y.hint)
+            }
+            _ => false,
+        }
+    }
+    /// The rank of a term that is opened next: a field of an instance comes before every definition.
+    fn field_first(&self, a: ExprId, rank: (u8, u32)) -> (u8, u32) {
+        if matches!(self.node(self.head(a)), Node::Proj(..)) {
+            (3, 0)
+        } else {
+            rank
+        }
+    }
+    /// Two applications of one abbreviation with equal arguments are equal, and here that is enough. Lean's kernel
+    /// compares arguments first only below a definition with a height: it opens these two, and what it finds then may be
+    /// a number that it refuses. Such steps are done until an operation is computed or arguments come first: those of a
+    /// definition that such a step has brought there nobody has compared, so they are.
+    fn follow_abbrevs(&mut self, mut a: ExprId, mut b: ExprId) -> R<()> {
+        let mut known = true;
+        while !self.ex.has_fvar(a) && !self.ex.has_fvar(b) {
+            self.guard()?;
+            // common successors go first, and the terms before the same field of them
+            let peeled = match (self.pred(a), self.pred(b)) {
+                (Some(p), Some(q)) => Some((p, q)),
+                _ => self.same_field(a, b),
+            };
+            if let Some((p, q)) = peeled {
+                if p == q {
+                    return Ok(());
+                }
+                // what costs nothing is done before anything is computed
+                (a, b) = (self.whnf_core_fast(p, true)?, self.whnf_core_fast(q, true)?);
+                if a == b {
+                    return Ok(());
+                }
+                known &= a == p && b == q;
+                continue;
+            }
+            // what a recursor takes apart is reduced before anything is computed, too
+            let (c, d) = (self.recursor_first(a)?, self.recursor_first(b)?);
+            if c != a || d != b {
+                if c == d {
+                    return Ok(());
+                }
+                (a, b, known) = (c, d, false);
+                continue;
+            }
+            if self.compute_closed(a, b)?.1 {
+                return Ok(());
+            }
+            let (Some(x), Some(y)) = (self.blocking_def(a), self.blocking_def(b)) else {
+                // what a step has brought in is compared as Lean's kernel goes on to compare it: the fields are read
+                // first, then all is asked. That it is equal is known, and a number that it refuses says so by itself
+                if known {
+                    return Ok(());
+                }
+                let (c, d) = (self.whnf_core_fast(a, false)?, self.whnf_core_fast(b, false)?);
+                if c != d && (c != a || d != b) {
+                    (a, b) = (c, d);
+                    continue;
+                }
+                if c != d {
+                    self.def_eq_core(a, b)?;
+                }
+                return Ok(());
+            };
+            let (h, k) = (self.field_first(a, hint_rank(x.hint)), self.field_first(b, hint_rank(y.hint)));
+            if x.name == y.name && self.arguments_first(a, x.hint) {
+                if known {
+                    return Ok(());
+                }
+                if self.lv.eq_lists(x.levels, y.levels) {
+                    let saved = Self::begin_arg_cmp();
+                    let r = self.compare_wrappers(a, b);
+                    Self::end_arg_cmp(saved);
+                    match r? {
+                        Out::Yes => return Ok(()),
+                        Out::No => {}
+                        Out::Exceeded => Self::raise_budget(),
+                    }
+                }
+            }
+            known = false;
+            let (c, d) = (a, b);
+            if h >= k {
+                let u = self.unfold_blocking(a)?;
+                a = self.whnf_core_fast(u, true)?;
+            }
+            if k >= h {
+                let u = self.unfold_blocking(b)?;
+                b = self.whnf_core_fast(u, true)?;
+            }
+            if a == b || a == c && b == d {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     fn step_side(&mut self, e: ExprId) -> R<(ExprId, bool)> {
         if let Some(&r) = self.c.step.get(&e) {
             return Ok((r, r != e));
@@ -412,26 +637,76 @@ impl Kernel {
             // On an open term, try the native operation only when every argument is a numeral, a
             // let-bound variable or a free variable (cheap to bring to whnf); otherwise unfolding has
             // the first chance.
-            let cheap = !self.ex.open_fvar(e);
+            let cheap = !self.ex.open_fvar(e) || self.far_pow(e)?;
             if cheap {
-                if let Some(r) = self.reduce_native(e)? {
-                    let w = self.whnf_core_fast(r, true)?;
-                    return Ok((w, true));
-                }
-                if self.defeq_native_stuck(e)? {
-                    return Ok((e, false));
+                // where Lean's kernel computes it, that was done before (`compute_closed`)
+                match self.quietly(|k| Ok((k.reduce_native(e)?, k.defeq_native_stuck(e)?)))? {
+                    Some((Some(r), _)) => return Ok((self.whnf_core_fast(r, true)?, true)),
+                    Some((None, true)) => return Ok((e, false)),
+                    Some((None, false)) => {}
+                    // With a variable on the other side Lean's kernel does not compute it either, but opens it: `t / 0` and
+                    // `t * 0` do not need t. It may find what we do not
+                    None => {
+                        self.ex.unknown |= !self.ex.refused;
+                        if self.ex.refused {
+                            return Ok((e, false));
+                        }
+                        // its own two numbers may be the ones refused: opened, it would count down from the second
+                        if self.quietly(|k| k.defeq_native_stuck(e))? == Some(true) {
+                            return match self.pow_step(e)? {
+                                Some(r) => Ok((r, true)),
+                                None => Ok((e, false)),
+                            };
+                        }
+                    }
                 }
             }
-        } else if !self.ex.has_fvar(e) {
+        } else if !self.ex.has_fvar(e) && !self.ex.look {
             // A closed term whose head is not a native operation: compute its weak head normal form.
-            let w = self.whnf(e)?;
-            if w != e {
-                return Ok((w, true));
+            if let Some(w) = self.quietly(|k| k.whnf(e))? {
+                if w != e {
+                    return Ok((w, true));
+                }
             }
         }
         let u = self.unfold_blocking(e)?;
         let w = self.whnf_core_fast(u, true)?;
         Ok((w, true))
+    }
+
+    /// `Nat.pow m n` with an n so big that no number but 0 and 1 has such a power (`WORDS`). The definition would count down
+    /// from it, so the operation is tried first even if m is an open term: it may come to a number.
+    fn far_pow(&mut self, e: ExprId) -> R<bool> {
+        let Node::App(f, x) = self.node(e) else { return Ok(false) };
+        let Node::App(h, _) = self.node(f) else { return Ok(false) };
+        let Node::Const(n, _) = self.node(h) else { return Ok(false) };
+        if self.pre.ops.get(&n) != Some(&Op::Pow) || self.ex.has_fvar(x) {
+            return Ok(false);
+        }
+        Ok(self.quietly(|k| k.whnf(x))?.and_then(|x| self.nat_value(x)).is_some_and(|x| x.bits() > 24))
+    }
+
+    /// `Nat.pow m n` with a number for n that is not 0: `Nat.mul (Nat.pow m (n - 1)) m`, the equation that `check_pow`
+    /// verified. Lean's kernel gets there by the definition, and what it finds has other letters than `Nat.pow m (n - 1)`:
+    /// beside that very term it computes both, and refuses. So m stands below a beta step in the smaller power.
+    fn pow_step(&mut self, e: ExprId) -> R<Option<ExprId>> {
+        let (h, args) = self.spine(e);
+        let Node::Const(n, _) = self.node(h) else { return Ok(None) };
+        if self.pre.ops.get(&n) != Some(&Op::Pow) || args.len() != 2 {
+            return Ok(None);
+        }
+        let x = self.whnf(args[1])?;
+        let Some(x) = self.nat_value(x).filter(|x| !x.is_zero()) else { return Ok(None) };
+        let x = self.mk_nat(x.sub(&Nat::from_u64(1)));
+        let mul = self.mk_const(self.pre.nat_mul, 0);
+        let nat = self.mk_const(self.pre.nat, 0);
+        let v = self.mk_bvar(0);
+        let id = self.mk_lam(nat, v);
+        let base = self.mk_app(id, args[0]);
+        let p = self.mk_app(h, base);
+        let p = self.mk_app(p, x);
+        let m = self.mk_app(mul, p);
+        Ok(Some(self.mk_app(m, args[0])))
     }
 
     fn rule2(&mut self, a: ExprId, b: ExprId) -> R<Option<Out>> {
@@ -631,16 +906,16 @@ impl Kernel {
         }
     }
 
-    fn def_eq_core(&mut self, a0: ExprId, b0: ExprId) -> R<Out> {
+    pub(crate) fn def_eq_core(&mut self, a0: ExprId, b0: ExprId) -> R<Out> {
         let mut a = a0;
         let mut b = b0;
         'restart: loop {
             self.guard()?;
-            if Self::budget_tick() {
+            if self.spoilt() || Self::budget_tick() {
                 return Ok(Out::Exceeded);
             }
             // 1
-            if a == b || self.eq_find(a) == self.eq_find(b) {
+            if a == b || self.known_eq(a, b) {
                 return Ok(Out::Yes);
             }
             // 2
@@ -655,9 +930,10 @@ impl Kernel {
                 }
             }
             // 4
-            let ta = self.infer(a, false)?;
-            if self.is_prop(ta)? {
-                let tb = self.infer(b, false)?;
+            let ta = self.beside(|k| k.infer(a, false))?;
+            if self.beside(|k| k.is_prop(ta))? {
+                let tb = self.beside(|k| k.infer(b, false))?;
+                // it reads the types of the proofs as they stand, before it reduces them, and compares them here
                 let r = self.def_eq_core(ta, tb)?;
                 return Ok(if r == Out::Yes { self.yes(a, b) } else { r });
             }
@@ -667,7 +943,8 @@ impl Kernel {
             if a2 != a || b2 != b {
                 a = a2;
                 b = b2;
-                if a == b || self.eq_find(a) == self.eq_find(b) {
+                self.look_met(a, b)?;
+                if a == b || self.known_eq(a, b) {
                     return Ok(self.yes(a, b));
                 }
                 if let Some(r) = self.rule2(a, b)? {
@@ -677,13 +954,54 @@ impl Kernel {
             // 6
             loop {
                 self.guard()?;
-                if Self::budget_tick() {
+                if self.spoilt() || Self::budget_tick() {
                     return Ok(Out::Exceeded);
                 }
                 // 6a
                 if let (Some(pa), Some(pb)) = (self.pred(a), self.pred(b)) {
                     let r = self.def_eq_core(pa, pb)?;
                     return Ok(if r == Out::Yes { self.yes(a, b) } else { r });
+                }
+                if self.ex.in_order || !self.same_recursor(a, b) {
+                    let (c, d) = (self.recursor_first(a)?, self.recursor_first(b)?);
+                    // the first pass asks only whether a number is refused there, and goes on with the two terms as they
+                    // are: reduced alone, a recursor over a long number runs past the place where the two sides meet
+                    if self.spoilt() {
+                        continue;
+                    }
+                    if self.ex.in_order && (c != a || d != b) {
+                        (a, b) = (c, d);
+                        if a == b || self.known_eq(a, b) {
+                            return Ok(self.yes(a, b));
+                        }
+                        if let Some(r) = self.rule2(a, b)? {
+                            return Ok(if r == Out::Yes { self.yes(a, b) } else { r });
+                        }
+                        continue;
+                    }
+                }
+                // in a look, for the first pass has tried all arguments before
+                if self.ex.look {
+                    if let Some([c, d]) = self.look_field(a, b)? {
+                        if c == d || self.known_eq(c, d) {
+                            return Ok(self.yes(a, b));
+                        }
+                        (a, b) = (c, d);
+                        continue 'restart;
+                    }
+                }
+                // Lean's kernel computes two closed sides, where an operation is at the head, before it looks at anything
+                // else; a number that it refuses is noted
+                let ([c, d], _) = self.compute_closed(a, b)?;
+                if c != a || d != b {
+                    (a, b) = (c, d);
+                    if a == b || self.known_eq(a, b) {
+                        return Ok(self.yes(a, b));
+                    }
+                    if let Some(r) = self.rule2(a, b)? {
+                        return Ok(if r == Out::Yes { self.yes(a, b) } else { r });
+                    }
+                    continue;
                 }
                 let ba = self.blocking_def(a);
                 let bb = self.blocking_def(b);
@@ -694,20 +1012,19 @@ impl Kernel {
                     if let (Node::Const(na, la), Node::Const(nb, lb)) =
                         (self.node(self.head(a)), self.node(self.head(b)))
                     {
-                        let is_rec = |n: NameId| {
-                            matches!(
-                                self.env.get(n).map(|d| &d.kind),
-                                Some(Kind::Rec(_)) | Some(Kind::Quot(QuotKind::Lift)) | Some(Kind::Quot(QuotKind::Ind))
-                            )
-                        };
-                        if na == nb && is_rec(na) && (la == lb || self.lv.eq_lists(la, lb)) {
+                        if na == nb && self.is_recursor(na) && (la == lb || self.lv.eq_lists(la, lb)) {
                             let key = pair_key(a, b);
                             if !self.c.neq.contains(&key) {
                                 let saved = Self::begin_arg_cmp();
-                                let r = self.compare_wrappers(a, b);
+                                let r = self.tried_wrappers(a, b);
                                 Self::end_arg_cmp(saved);
                                 match r? {
-                                    Out::Yes => return Ok(self.yes(a, b)),
+                                    Out::Yes => {
+                                        // Lean's kernel reduces the majors first
+                                        self.whnf_core_fast(a, false)?;
+                                        self.whnf_core_fast(b, false)?;
+                                        return Ok(self.yes(a, b));
+                                    }
                                     Out::No => {
                                         self.c.neq.insert(key);
                                     }
@@ -727,12 +1044,23 @@ impl Kernel {
                     (Some(x), Some(y)) => {
                         if x.name == y.name && (x.levels == y.levels || self.lv.eq_lists(x.levels, y.levels)) {
                             let key = pair_key(a, b);
-                            if !self.c.neq.contains(&key) {
+                            let first = self.arguments_first(a, x.hint);
+                            // Lean's kernel opens two abbreviations before it looks at their arguments
+                            if !self.c.neq.contains(&key) && (first || !self.ex.look) {
                                 let saved = Self::begin_arg_cmp();
-                                let r = self.compare_wrappers(a, b);
+                                let r = if first {
+                                    self.compare_wrappers(a, b)
+                                } else {
+                                    self.tried_wrappers(a, b)
+                                };
                                 Self::end_arg_cmp(saved);
                                 match r? {
-                                    Out::Yes => return Ok(self.yes(a, b)),
+                                    Out::Yes => {
+                                        if !first {
+                                            self.follow_abbrevs(a, b)?;
+                                        }
+                                        return Ok(self.yes(a, b));
+                                    }
                                     Out::No => {
                                         self.c.neq.insert(key);
                                         Step::Both
@@ -747,8 +1075,10 @@ impl Kernel {
                                 Step::Both
                             }
                         } else {
-                            let ha = hint_rank(x.hint);
-                            let hb = hint_rank(y.hint);
+                            let (mut ha, mut hb) = (hint_rank(x.hint), hint_rank(y.hint));
+                            if self.ex.in_order {
+                                (ha, hb) = (self.field_first(a, ha), self.field_first(b, hb));
+                            }
                             if ha > hb {
                                 Step::A
                             } else if hb > ha {
@@ -784,7 +1114,8 @@ impl Kernel {
                     break;
                 }
                 // 6f
-                if a == b || self.eq_find(a) == self.eq_find(b) {
+                self.look_met(a, b)?;
+                if a == b || self.known_eq(a, b) {
                     return Ok(self.yes(a, b));
                 }
                 if let Some(r) = self.rule2(a, b)? {
@@ -870,146 +1201,151 @@ impl Kernel {
                     }
                 }
             }
-            // 10
-            let a_lam = matches!(self.node(a), Node::Lam(..));
-            let b_lam = matches!(self.node(b), Node::Lam(..));
-            if a_lam != b_lam {
-                let (lam_side, other) = if a_lam { (a, b) } else { (b, a) };
-                let ty = self.infer(other, false)?;
-                let ty = self.whnf(ty)?;
-                if let Node::Pi(dom, _) = self.node(ty) {
-                    let x = self.open(dom);
-                    let ox = self.mk_app(other, x);
-                    let body = self.abstract_fvars(ox, &[x]);
-                    self.close(1);
-                    let eta = self.mk_lam(dom, body);
-                    match self.def_eq_core(lam_side, eta)? {
-                        Out::Yes => return Ok(self.yes(a, b)),
-                        Out::No => {}
-                        Out::Exceeded => return Ok(Out::Exceeded),
-                    }
-                }
-            }
-            // 11
-            if let Some((s, np, nf, args)) = self.full_ctor_app(a) {
-                let ta = self.infer(a, false)?;
-                let tb = self.infer(b, false)?;
-                match self.def_eq_core(ta, tb)? {
-                    Out::Yes => {
-                        let mut ok = true;
-                        for i in 0..nf {
-                            let field = args[(np + i) as usize];
-                            let proj = self.mk_proj(s, i, b);
-                            match self.def_eq_core(field, proj)? {
-                                Out::Yes => {}
-                                Out::No => {
-                                    ok = false;
-                                    break;
-                                }
-                                Out::Exceeded => return Ok(Out::Exceeded),
-                            }
-                        }
-                        if ok {
-                            return Ok(self.yes(a, b));
-                        }
-                    }
-                    Out::No => {}
-                    Out::Exceeded => return Ok(Out::Exceeded),
-                }
-            } else if let Some((s, np, nf, args)) = self.full_ctor_app(b) {
-                let ta = self.infer(a, false)?;
-                let tb = self.infer(b, false)?;
-                match self.def_eq_core(ta, tb)? {
-                    Out::Yes => {
-                        let mut ok = true;
-                        for i in 0..nf {
-                            let field = args[(np + i) as usize];
-                            let proj = self.mk_proj(s, i, a);
-                            match self.def_eq_core(field, proj)? {
-                                Out::Yes => {}
-                                Out::No => {
-                                    ok = false;
-                                    break;
-                                }
-                                Out::Exceeded => return Ok(Out::Exceeded),
-                            }
-                        }
-                        if ok {
-                            return Ok(self.yes(a, b));
-                        }
-                    }
+            // 10 to 14
+            return self.beside(|k| k.last_rules(a, b));
+        }
+    }
+    /// What is asked when all else has said no. Where Lean's kernel asks it was never found out: `beside`.
+    fn last_rules(&mut self, a: ExprId, b: ExprId) -> R<Out> {
+        // 10
+        let a_lam = matches!(self.node(a), Node::Lam(..));
+        let b_lam = matches!(self.node(b), Node::Lam(..));
+        if a_lam != b_lam {
+            let (lam_side, other) = if a_lam { (a, b) } else { (b, a) };
+            let ty = self.infer(other, false)?;
+            let ty = self.whnf(ty)?;
+            if let Node::Pi(dom, _) = self.node(ty) {
+                let x = self.open(dom);
+                let ox = self.mk_app(other, x);
+                let body = self.abstract_fvars(ox, &[x]);
+                self.close(1);
+                let eta = self.mk_lam(dom, body);
+                match self.def_eq_core(lam_side, eta)? {
+                    Out::Yes => return Ok(self.yes(a, b)),
                     Out::No => {}
                     Out::Exceeded => return Ok(Out::Exceeded),
                 }
             }
-            // 12
-            let ps = match self.partial_side(a)? {
-                Some(d) => Some((d, b)),
-                None => match self.partial_side(b)? {
-                    Some(d) => Some((d, a)),
-                    None => None,
-                },
-            };
-            if let Some((dom, other)) = ps {
-                let oty = self.infer(other, false)?;
-                let oty = self.whnf(oty)?;
-                let same_dom = match self.node(oty) {
-                    Node::Pi(odom, _) => {
-                        if dom == odom {
-                            Out::Yes
-                        } else {
-                            self.def_eq_core(dom, odom)?
-                        }
-                    }
-                    _ => Out::No,
-                };
-                if same_dom == Out::Exceeded {
-                    return Ok(Out::Exceeded);
-                }
-                if same_dom == Out::Yes {
-                    let x = self.open(dom);
-                    let ax = self.mk_app(a, x);
-                    let bx = self.mk_app(b, x);
-                    let key = pair_key(a, b);
-                    ACTIVE_ETA.with(|v| v.borrow_mut().push(key));
-                    let r = self.def_eq_core(ax, bx);
-                    ACTIVE_ETA.with(|v| v.borrow_mut().pop());
-                    self.close(1);
-                    match r? {
-                        Out::Yes => return Ok(self.yes(a, b)),
-                        Out::No => {}
-                        Out::Exceeded => return Ok(Out::Exceeded),
-                    }
-                }
-            }
-            // 13
-            let a_lit = matches!(self.node(a), Node::NatLit(_) | Node::StrLit(_) | Node::BytesLit(_));
-            let b_lit = matches!(self.node(b), Node::NatLit(_) | Node::StrLit(_) | Node::BytesLit(_));
-            if a_lit != b_lit {
-                let (lit, other) = if a_lit { (a, b) } else { (b, a) };
-                let h = self.head(other);
-                let is_ctor_app = matches!(self.node(h), Node::Const(n, _) if self.env.ctor(n).is_some());
-                if is_ctor_app {
-                    if let Some(c) = self.lit_to_ctor(lit)? {
-                        match self.def_eq_core(c, other)? {
-                            Out::Yes => return Ok(self.yes(a, b)),
-                            Out::No => {}
+        }
+        // 11
+        if let Some((s, np, nf, args)) = self.full_ctor_app(a) {
+            let ta = self.infer(a, false)?;
+            let tb = self.infer(b, false)?;
+            match self.def_eq_core(ta, tb)? {
+                Out::Yes => {
+                    let mut ok = true;
+                    for i in 0..nf {
+                        let field = args[(np + i) as usize];
+                        let proj = self.mk_proj(s, i, b);
+                        match self.def_eq_core(field, proj)? {
+                            Out::Yes => {}
+                            Out::No => {
+                                ok = false;
+                                break;
+                            }
                             Out::Exceeded => return Ok(Out::Exceeded),
                         }
                     }
+                    if ok {
+                        return Ok(self.yes(a, b));
+                    }
                 }
+                Out::No => {}
+                Out::Exceeded => return Ok(Out::Exceeded),
             }
-            // 14
+        } else if let Some((s, np, nf, args)) = self.full_ctor_app(b) {
             let ta = self.infer(a, false)?;
-            if self.unit_like(ta)? {
-                let tb = self.infer(b, false)?;
-                match self.def_eq_core(ta, tb)? {
+            let tb = self.infer(b, false)?;
+            match self.def_eq_core(ta, tb)? {
+                Out::Yes => {
+                    let mut ok = true;
+                    for i in 0..nf {
+                        let field = args[(np + i) as usize];
+                        let proj = self.mk_proj(s, i, a);
+                        match self.def_eq_core(field, proj)? {
+                            Out::Yes => {}
+                            Out::No => {
+                                ok = false;
+                                break;
+                            }
+                            Out::Exceeded => return Ok(Out::Exceeded),
+                        }
+                    }
+                    if ok {
+                        return Ok(self.yes(a, b));
+                    }
+                }
+                Out::No => {}
+                Out::Exceeded => return Ok(Out::Exceeded),
+            }
+        }
+        // 12
+        let ps = match self.partial_side(a)? {
+            Some(d) => Some((d, b)),
+            None => match self.partial_side(b)? {
+                Some(d) => Some((d, a)),
+                None => None,
+            },
+        };
+        if let Some((dom, other)) = ps {
+            let oty = self.infer(other, false)?;
+            let oty = self.whnf(oty)?;
+            let same_dom = match self.node(oty) {
+                Node::Pi(odom, _) => {
+                    if dom == odom {
+                        Out::Yes
+                    } else {
+                        self.def_eq_core(dom, odom)?
+                    }
+                }
+                _ => Out::No,
+            };
+            if same_dom == Out::Exceeded {
+                return Ok(Out::Exceeded);
+            }
+            if same_dom == Out::Yes {
+                let x = self.open(dom);
+                let ax = self.mk_app(a, x);
+                let bx = self.mk_app(b, x);
+                let key = pair_key(a, b);
+                ACTIVE_ETA.with(|v| v.borrow_mut().push(key));
+                let r = self.def_eq_core(ax, bx);
+                ACTIVE_ETA.with(|v| v.borrow_mut().pop());
+                self.close(1);
+                match r? {
                     Out::Yes => return Ok(self.yes(a, b)),
-                    Out::No => return Ok(Out::No),
+                    Out::No => {}
                     Out::Exceeded => return Ok(Out::Exceeded),
                 }
             }
-            return Ok(Out::No);
         }
+        // 13
+        let a_lit = matches!(self.node(a), Node::NatLit(_) | Node::StrLit(_) | Node::BytesLit(_));
+        let b_lit = matches!(self.node(b), Node::NatLit(_) | Node::StrLit(_) | Node::BytesLit(_));
+        if a_lit != b_lit {
+            let (lit, other) = if a_lit { (a, b) } else { (b, a) };
+            let h = self.head(other);
+            let is_ctor_app = matches!(self.node(h), Node::Const(n, _) if self.env.ctor(n).is_some());
+            if is_ctor_app {
+                if let Some(c) = self.lit_to_ctor(lit)? {
+                    match self.def_eq_core(c, other)? {
+                        Out::Yes => return Ok(self.yes(a, b)),
+                        Out::No => {}
+                        Out::Exceeded => return Ok(Out::Exceeded),
+                    }
+                }
+            }
+        }
+        // 14
+        let ta = self.infer(a, false)?;
+        if self.unit_like(ta)? {
+            let tb = self.infer(b, false)?;
+            match self.def_eq_core(ta, tb)? {
+                Out::Yes => return Ok(self.yes(a, b)),
+                Out::No => return Ok(Out::No),
+                Out::Exceeded => return Ok(Out::Exceeded),
+            }
+        }
+        Ok(Out::No)
     }
 }

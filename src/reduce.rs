@@ -130,15 +130,25 @@ impl Kernel {
             }
             // A constructor application is in weak head normal form: never reduce inside it. `Nat.succ` is the one
             // exception: a closed `Nat.succ a` is computed natively when `a` is a literal (so `OfNat.ofNat` numerals
-            // reduce), while a `Nat.succ` over a term with free variables stays put (else `Nat.add x n` would unfold
-            // n times, one whnf frame per successor).
+            // reduce). Over a term with free variables it is computed when that comes to a literal within a limit
+            // (`below_succ`), and else stays put: `Nat.add x n` would unfold n times, one whnf frame per successor.
             if let Node::Const(n, _) = self.node(self.head(cur)) {
                 if self.env.ctor(n).is_some() {
                     if n != self.pre.nat_succ {
                         break;
                     }
                     let (_, args) = self.spine(cur);
-                    if args.len() != 1 || self.ex.has_fvar(args[0]) {
+                    if args.len() != 1 {
+                        break;
+                    }
+                    if self.ex.look {
+                        // Lean's kernel does the same with what is below, also over a variable
+                        self.whnf(args[0])?;
+                    }
+                    if self.ex.has_fvar(args[0]) {
+                        if let Some(v) = self.below_succ(args[0]) {
+                            cur = v
+                        }
                         break;
                     }
                 }
@@ -165,6 +175,36 @@ impl Kernel {
             self.c.whnf.insert(x, cur);
         }
         Ok(cur)
+    }
+
+    /// `Nat.succ t`, t with a free variable in it, as a literal: Lean's kernel brings t to its number, too, and compares
+    /// or computes with that; without it an operation on `Nat.succ t` is opened and counts t down one by one. A look: what
+    /// is not done within its limit, or meets a number that Lean's kernel refuses, leaves nothing behind but the memo's
+    /// finished forms, and `Nat.succ t` stays as it is.
+    fn below_succ(&mut self, t: ExprId) -> Option<ExprId> {
+        const LOOKS: u32 = 256; // one within another: `x + n` is one more at each step, and each leaves its form in the memo
+        const STEPS: u64 = 1 << 16; // for all of them together
+        if self.looks == LOOKS || !self.pre.nat_ok {
+            return None;
+        }
+        let noted = (self.ex.unknown, self.ex.refused, self.ex.refusals);
+        let (max, depth, quiet) = (self.max_steps, self.depth, std::mem::replace(&mut self.ex.quiet, true));
+        if self.looks == 0 {
+            self.max_steps = max.min(self.steps + STEPS)
+        }
+        self.looks += 1;
+        let v = self.native_arg(t);
+        self.looks -= 1;
+        (self.max_steps, self.depth, self.ex.quiet) = (max, depth, quiet);
+        let done = self.ex.refusals == noted.2;
+        (self.ex.unknown, self.ex.refused, self.ex.refusals) = noted;
+        match v {
+            Ok(Some(v)) if done => match crate::native::made(v.add(&Nat::from_u64(1))) {
+                Long::Is(v) => Some(self.mk_nat(v)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// If the head of `e` is a constant that is a definition: its value with the levels put in, applied to the
@@ -207,15 +247,16 @@ impl Kernel {
             return Ok(None);
         }
         match op {
+            // rules of ours: Lean's kernel opens the two definitions
             Op::BytesSize => {
-                let v = self.whnf(args[0])?;
+                let v = self.beside(|k| k.whnf(args[0]))?;
                 let Node::BytesLit(i) = self.node(v) else { return Ok(None) };
                 let len = self.ex.bytes(i).len() as u64;
                 Ok(Some(self.mk_nat(Nat::from_u64(len))))
             }
             Op::BytesGet => {
-                let v = self.whnf(args[0])?;
-                let idx = self.whnf(args[1])?;
+                let v = self.beside(|k| k.whnf(args[0]))?;
+                let idx = self.beside(|k| k.whnf(args[1]))?;
                 let Node::BytesLit(i) = self.node(v) else { return Ok(None) };
                 let Some(idx) = self.nat_value(idx) else { return Ok(None) };
                 let b = self.ex.bytes(i);
@@ -226,8 +267,9 @@ impl Kernel {
                 Ok(Some(self.mk_nat(Nat::from_u64(r))))
             }
             Op::Beq | Op::Ble => {
-                let (a, b) = (self.native_arg(args[0])?, self.native_arg(args[1])?);
-                let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+                let Some(a) = self.native_arg(args[0])? else { return Ok(None) };
+                let Some(b) = self.native_arg(args[1])? else { return Ok(None) };
+                self.look_long((a.limb_count() + b.limb_count()) as u64)?;
                 let r = if op == Op::Beq { a == b } else { (*a).cmp(&b) != std::cmp::Ordering::Greater };
                 Ok(Some(self.mk_bool(r)))
             }
@@ -280,34 +322,88 @@ impl Kernel {
         Ok(self.nat_value(w))
     }
 
+    /// The number, if it is one that is computed; else it is noted that Lean's kernel refuses it. An attempt (`quietly`)
+    /// ends there.
+    pub(crate) fn long(&mut self, v: Long) -> R<Option<Nat>> {
+        match v {
+            Long::Is(v) => return Ok(Some(v)),
+            Long::Refused => {}
+            Long::Over => self.ex.unknown = true,
+        }
+        if self.ex.unsure {
+            return decline("a look: a refused number where the order of Lean's kernel is not known");
+        }
+        self.ex.refused = true;
+        self.ex.refusals += 1;
+        if self.ex.quiet {
+            return decline("a number that Lean's kernel refuses");
+        }
+        Ok(None)
+    }
+    /// An attempt: something is asked that Lean's kernel does not ask here. The first number on the way that it refuses
+    /// ends the attempt, with None, and says nothing about the file. In an attempt within an attempt it ends both.
+    pub(crate) fn quietly<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
+        let (unknown, refused, refusals) = (self.ex.unknown, self.ex.refused, self.ex.refusals);
+        let (outer, depth) = (std::mem::replace(&mut self.ex.quiet, true), self.depth);
+        let r = f(self);
+        self.ex.quiet = outer;
+        if self.ex.refusals == refusals || outer {
+            return r.map(Some);
+        }
+        (self.ex.unknown, self.ex.refused, self.depth) = (unknown, refused, depth);
+        Ok(None)
+    }
+
+    /// The audit asks something of its own: a number that Lean's kernel refuses there says nothing about the file, and one
+    /// that the file has met says nothing here (`step_side` gives up behind one). What was remembered on the way goes, for
+    /// the next question must meet the number again.
+    #[cfg(audit)]
+    pub(crate) fn aside<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = (self.ex.unknown, self.ex.refused, self.ex.refusals);
+        (self.ex.unknown, self.ex.refused) = (false, false);
+        let r = f(self);
+        if self.ex.refusals != was.2 {
+            self.en.ask.long[!self.en.ask.on as usize] += 1;
+            self.c.clear()
+        }
+        (self.ex.unknown, self.ex.refused, self.ex.refusals) = was;
+        r
+    }
+
     /// The result of a native operation with a number for an answer. None if an argument is not a numeral.
     fn native_nat(&mut self, op: Op, args: &[ExprId]) -> R<Option<Rc<Nat>>> {
         if op == Op::Succ {
             let v = self.native_arg(args[0])?;
-            return Ok(v.map(|a| Rc::new(a.add(&Nat::from_u64(1)))));
+            let Some(v) = v else { return Ok(None) };
+            self.look_long(v.limb_count() as u64)?;
+            let v = self.long(crate::native::made(v.add(&Nat::from_u64(1))))?;
+            if v.is_none() {
+                // it would stay as a successor, and what is asked of it would be computed step by step
+                return decline("a successor too long for Lean's kernel");
+            }
+            return Ok(v.map(Rc::new));
         }
-        let (a, b) = (self.native_arg(args[0])?, self.native_arg(args[1])?);
-        let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+        // the second is not asked for when the first is no number, as in Lean's kernel
+        let Some(a) = self.native_arg(args[0])? else { return Ok(None) };
+        let Some(b) = self.native_arg(args[1])? else { return Ok(None) };
+        self.look_words(op, &a, &b)?;
         let r = match op {
-            Op::Add => a.add(&b),
+            Op::Add | Op::Mul | Op::ShiftLeft | Op::Pow => {
+                let v = match op {
+                    Op::Add => crate::native::made(a.add(&b)),
+                    Op::Mul => crate::native::mul(&a, &b),
+                    Op::Pow => crate::native::pow(&a, &b),
+                    _ => crate::native::shl(&a, &b),
+                };
+                return Ok(self.long(v)?.map(Rc::new));
+            }
             Op::Sub => a.sub(&b),
-            Op::Mul => a.mul(&b),
             Op::Div => a.div_mod(&b).0,
             Op::Mod => a.div_mod(&b).1,
             Op::Gcd => a.gcd(&b),
             Op::Land => a.and(&b),
             Op::Lor => a.or(&b),
             Op::Xor => a.xor(&b),
-            Op::ShiftLeft | Op::Pow => {
-                match if op == Op::Pow { crate::native::pow(&a, &b) } else { crate::native::shl(&a, &b) } {
-                    Long::Is(v) => v,
-                    Long::Refused => return Ok(None),
-                    Long::Over => {
-                        self.ex.unknown = true;
-                        return Ok(None);
-                    }
-                }
-            }
             Op::ShiftRight => match b.to_u64() {
                 Some(s) if s < a.bits() => a.shr(s),
                 _ => Nat::from_u64(0),
@@ -321,6 +417,8 @@ impl Kernel {
     /// result is a term and the arguments it is applied to.
     fn reduce_rec(&mut self, head: ExprId, args: &[ExprId], cheap: bool) -> R<Option<(ExprId, Vec<ExprId>)>> {
         self.guard()?;
+        // Lean's kernel leaves only fields unread where it is quick: what a recursor takes apart it always reduces in full
+        let cheap = cheap && !self.ex.look;
         let Node::Const(n, ls) = self.node(head) else { return Ok(None) };
         let kind = match self.env.get(n).map(|d| &d.kind) {
             Some(Kind::Rec(_)) => 1u8,
@@ -345,7 +443,7 @@ impl Kernel {
                 return Ok(None);
             }
             let q = args[4];
-            let q2 = if cheap { self.whnf_core(q, true)? } else { self.whnf(q)? };
+            let q2 = self.beside(|k| if cheap { k.whnf_core(q, true) } else { k.whnf(q) })?;
             let Some(a) = self.quot_mk_arg(q2)? else { return Ok(None) };
             let h = args[3];
             let mut all = vec![a];
@@ -380,13 +478,18 @@ impl Kernel {
             None => (false, None, 0, 0),
         };
         let mut major = args[mi];
+        // a closed `Nat.succ x` is taken apart below as it is; Lean's kernel computes it first
+        if let Node::App(f, x) = self.node(major) {
+            if self.node(f) == Node::Const(self.pre.nat_succ, 0) && self.pre.nat_ok && (self.ex.look || !self.ex.has_fvar(x)) {
+                major = self.whnf(major)?;
+            }
+        }
         if let Some(c) = self.lit_to_ctor(major)? {
             major = c;
         }
         let mut found = self.ctor_app_fields(major, major_name)?;
         if found.is_none() && k {
-            let mty0 = self.infer(major, false)?;
-            let ty = self.whnf(mty0)?;
+            let ty = self.beside(|k| k.infer(major, false).and_then(|t| k.whnf(t)))?;
             let mut nm = None;
             if let Node::Const(iname, ils) = self.node(self.head(ty)) {
                 if iname == major_name {
@@ -395,8 +498,7 @@ impl Kernel {
                         if targs.len() >= k_nparams {
                             let c = self.mk_const(ctor, ils);
                             let m = self.mk_apps(c, &targs[..k_nparams]);
-                            let mty = self.infer(m, false)?;
-                            if self.def_eq(mty, ty)? {
+                            if self.beside(|k| k.infer(m, false).and_then(|t| k.def_eq(t, ty)))? {
                                 nm = Some(m);
                             }
                         }
@@ -413,10 +515,9 @@ impl Kernel {
         }
         // (a type whose level is zero for no levels at all is never a proposition: nothing to infer then)
         if found.is_none() && has_eta && !self.lv.is_never_zero(sort) {
-            let mty0 = self.infer(major, false)?;
-            let ty = self.whnf(mty0)?;
-            if self.is_prop(ty)? {
-                if let Some(m) = self.eta_struct(major, ty)? {
+            let ty = self.beside(|k| k.infer(major, false).and_then(|t| k.whnf(t)))?;
+            if self.beside(|k| k.is_prop(ty))? {
+                if let Some(m) = self.beside(|k| k.eta_struct(major, ty))? {
                     major = m;
                     found = self.ctor_app_fields(major, major_name)?;
                 }
@@ -430,9 +531,7 @@ impl Kernel {
             }
             found = self.ctor_app_fields(m3, major_name)?;
             if found.is_none() && has_eta {
-                let mty3 = self.infer(m3, false)?;
-                let ty = self.whnf(mty3)?;
-                if let Some(m) = self.eta_struct(m3, ty)? {
+                if let Some(m) = self.beside(|k| k.infer(m3, false).and_then(|t| k.whnf(t)).and_then(|t| k.eta_struct(m3, t)))? {
                     found = self.ctor_app_fields(m, major_name)?;
                 }
             }
@@ -616,7 +715,7 @@ impl Kernel {
 
     /// The numeral of a term already in weak head normal form: a literal, or a chain of `Nat.succ` over one.
     /// Gives up at once when what lies under the successors is not a literal (no reduction is attempted here).
-    fn nat_value(&self, mut e: ExprId) -> Option<Rc<Nat>> {
+    pub(crate) fn nat_value(&self, mut e: ExprId) -> Option<Rc<Nat>> {
         let mut extra = 0u64;
         loop {
             match self.node(e) {
