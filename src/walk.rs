@@ -6,7 +6,8 @@
 //! constants declared so far", never "has the expected type" (condition 5): what a place expects is asked again at
 //! every place. A failure ends the run, so a stamp may be written before the node's children are done: their ids are
 //! smaller, there is no circle. A node that comes back under another cell is not entered either if the variables that
-//! matter to it have the same types and values there and here (`moved`).
+//! matter to it have the same types and values there and here (`moved`), and a node that is new altogether is not entered
+//! if it is a copy of one that was (`alike.rs`).
 //!
 //! A type is a closure: the head constant's type under the spine's arguments, a cell's domain in the cells below it,
 //! what a function type leaves. Lambdas and `let` are checked against the type they must have, so that no function type
@@ -23,17 +24,41 @@ use crate::heap::*;
 use crate::info::*;
 use crate::kernel::*;
 use crate::level::LNode;
+/// N words of the caller's frame that nobody uses, to its end. Where the stack ends is an answer ("too deep"), so a function
+/// on a way that goes down by calls of itself keeps the bytes a turn that it had.
+macro_rules! room {
+    ($n:literal) => {
+        let room = std::mem::MaybeUninit::<[u64; $n]>::uninit();
+        unsafe { std::arch::asm!("/* {0} */", in(reg) room.as_ptr(), options(nostack, readonly, preserves_flags)) }
+    };
+}
+#[path = "walk_ask.rs"]
+mod walk_ask;
 #[path = "walk_eq.rs"]
 mod walk_eq;
 #[cfg(audit)]
 #[path = "walk_audit.rs"]
 mod walk_audit;
 #[cfg(audit)]
+#[path = "walk_both.rs"]
+pub mod walk_both;
+#[cfg(audit)]
 #[path = "walk_stamps.rs"]
 mod walk_stamps;
 #[cfg(audit)]
 #[path = "walk_yes.rs"]
 mod walk_yes;
+#[path = "walk_app.rs"]
+#[cfg_attr(any(audit, plainapp), allow(dead_code))]
+pub(crate) mod walk_app;
+use walk_ask::*;
+// Only equal_slow owns a comparison. lke_w_loop never writes PENDING.
+// The two closure words live for one walk, as do the environments they
+// refer to. An unfinished or failed walk never sets OWED.
+static mut PENDING: [[u64; 2]; 6] = [[0; 2]; 6];
+static mut OWED: u32 = 0;
+#[cfg(check_defer)]
+pub static mut VERIFY_PENDING: u64 = 0;
 use walk_eq::{tick, w};
 
 /// The machine's stack must stay above this address.
@@ -60,6 +85,9 @@ struct Kept {
     walked: IdSet<u64>,
     /// (node, d): its lowest loose variable from d on, or NONE32
     low: IdMap<u64, u32>,
+    /// the same by the plain version (`low_all`)
+    #[cfg(audit)]
+    low_all: IdMap<u64, u32>,
 }
 static mut KEPT: Option<Kept> = None;
 fn kept() -> &'static mut Kept {
@@ -69,6 +97,9 @@ fn kept() -> &'static mut Kept {
 fn kept_anew() {
     unsafe { (LEVELS_LEFT, FAR_LEFT) = (FREE_STEPS, FREE_STEPS) }
 }
+/// A walk has begun and has not ended with yes. Every failure ends the run today; whoever goes on after one calls
+/// `alike::forget` and sets this back, or the next walk ends the run (`alike.rs`, condition 7).
+static mut WALKING: bool = false;
 const MISMATCH: &str = "a term does not have the type that is wanted";
 /// What the walk's own functions answer: a failure is one word, tested in two instructions.
 pub(crate) type W<T> = Result<T, Box<Stop>>;
@@ -81,6 +112,7 @@ const RUN: usize = 16;
 /// whose argument was checked last, and what type it has if the walk had to find that itself (n = 0: it had not).
 /// `fun`: where a lambda stands at the head, what is left of it with the arguments up to `done` in its environment (n =
 /// 0: nobody knows).
+#[repr(C)]
 struct Spine {
     args: u32,
     done: u32,
@@ -88,7 +120,7 @@ struct Spine {
     fun: Cl,
 }
 
-/// The place of the innermost cell; the cell of variable i lies i places before it.
+/// The place of the innermost cell in `DOWN_AT`; the cell of variable i lies i places behind it.
 #[derive(Clone, Copy)]
 struct Top(*const u32);
 
@@ -115,7 +147,14 @@ impl Kernel {
     /// projections, literals; types. The answer is the level of the sort n lies in: n is a type; reject otherwise.
     pub fn check_type(&mut self, n: u32, up: u32) -> R<LevelId> {
         self.root(n, up)?;
+        #[cfg(not(audit))]
         let l = self.see(n).and_then(|()| self.level_of(n)).map_err(|e| *e)?;
+        #[cfg(audit)]
+        let l = {
+            walk_both::begin();
+            let l = self.see(n).and_then(|()| self.level_of(n)).map_err(|e| *e);
+            self.both(n, 0, |k, n, _| k.see(n).and_then(|()| k.level_of(n)), l)?
+        };
         self.done();
         #[cfg(audit)]
         {
@@ -127,17 +166,45 @@ impl Kernel {
     /// The same for a value whose type must be `ty`, which is checked already.
     pub fn check_value(&mut self, n: u32, up: u32, ty: u32) -> R<()> {
         self.root(n, up)?;
+        self.ex.watch |= nd(ty).flags & F_BIG != 0;
+        #[cfg(alike_attack)]
+        self.retry(n, up, ty)?;
+        #[cfg(not(audit))]
         self.has_type(n, cl(ty, ctx_env(0))).map_err(|e| *e)?;
+        #[cfg(audit)]
+        {
+            walk_both::begin();
+            let r = self.has_type(n, cl(ty, ctx_env(0))).map_err(|e| *e);
+            self.both(n, ty, |k, n, t| k.has_type(n, cl(t, ctx_env(0))).map(|()| 0), r.map(|()| 0))?;
+        }
         self.done();
         #[cfg(audit)]
         self.audit_root(n, up, ty);
+        Ok(())
+    }
+    /// The planted error `retry`: somebody goes on after a refusal, wipes the stamps, and asks again. `retry-trap`: and
+    /// puts the trap in `root` out of the way. `retry-forget`: and calls `alike::forget`, as they must.
+    #[cfg(alike_attack)]
+    fn retry(&mut self, n: u32, up: u32, ty: u32) -> R<()> {
+        use crate::alike::brk;
+        if brk("retry") && self.has_type(n, cl(ty, ctx_env(0))).is_err() {
+            clear(STAMPS_AT, self.ex.nfile as usize);
+            if brk("retry-trap") {
+                unsafe { WALKING = false }
+            }
+            if brk("retry-forget") {
+                crate::alike::forget()
+            }
+            self.cl.chain.truncate(0);
+            self.root(n, up)?
+        }
         Ok(())
     }
     fn root(&mut self, n: u32, up: u32) -> R<()> {
         if self.ex.loose(n) != 0 {
             return reject("loose bound variable");
         }
-        let set = crate::facts::lpset(n);
+        let set = self.facts.lp.lpset(n);
         // written by the reader; 0: none. The flag says the same and is made another way
         if (set != 0) != (nd(n).flags & F_LP != 0) {
             limit(if cfg!(audit) {
@@ -149,14 +216,32 @@ impl Kernel {
         if set != 0 && !self.lpset_within(set, up) {
             return reject("unknown universe level parameter");
         }
+        self.ex.watch = nd(n).flags & F_BIG != 0 || self.env.big_late;
         debug_assert!(self.cl.chain.is_empty());
         self.cl.chain.truncate(0);
         self.cl.begin();
         unsafe { SP_MIN = self.stack_base - self.max_stack }
         kept_anew();
+        #[cfg(any(audit, tiny, narrow, alike_judge, alike_attack))]
+        crate::alike::hashes_stand(self.facts.done);
+        if cfg!(any(audit, tiny, narrow, alike_judge)) && (n >= self.facts.done || !is_file(n)) {
+            // `alike.rs`, condition 8
+            limit("AUDIT: a root that is no node of the file or may yet be dropped")
+        }
+        unsafe {
+            #[cfg(any(audit, tiny, narrow, alike_judge))]
+            {
+                crate::alike::WALKS += 1
+            }
+            if WALKING {
+                limit("a walk begins after one that did not end")
+            }
+            WALKING = true
+        }
         Ok(())
     }
     fn done(&mut self) {
+        unsafe { WALKING = false }
         walk_eq::report();
         #[cfg(audit)]
         self.audit_report();
@@ -184,18 +269,30 @@ impl Kernel {
             return e2;
         }
         let (e2, off) = self.cl.new_env(o.len + 1, o.ls);
-        unsafe { std::ptr::copy(slot(o.off) as *const [u32; 2], slot(off), o.len as usize) }
+        copy_slots(o.off, off, o.len);
         *slot(off + o.len) = v;
         e2
     }
-    /// e with the variable of the context at position d, the last one, as its new variable 0.
+    /// e with the variable of the context at position d, the last one, as its new variable 0. `own`: e was made by
+    /// the frame that asks (its number is at or above the etop at that frame's start), so nobody else holds its
+    /// number: if its slots are the last ones it is extended in place, its record's length counted up (condition 11:
+    /// environment numbers are given out from etop, which inside a frame only goes up, so no other live environment
+    /// has this number; the frame's etop is put back at its end and the number is dead then).
     #[inline(always)]
-    fn under(&mut self, e: u32, d: usize) -> u32 {
+    fn under_own(&mut self, e: u32, d: usize, own: bool) -> u32 {
         if e == ctx_env(d) {
-            ctx_env(d + 1)
-        } else {
-            self.extend(e, *slot(d as u32))
+            return ctx_env(d + 1);
         }
+        if own {
+            let o = *env(e);
+            if o.off + o.len == self.cl.stop && self.cl.stop as usize + 1 <= SLOTS_MAX - DEPTH {
+                *slot(self.cl.stop) = *slot(d as u32);
+                self.cl.stop += 1;
+                unsafe { *env_at(e) = Env { off: o.off, len: o.len + 1, ls: o.ls, pad: 0 } };
+                return e;
+            }
+        }
+        self.extend(e, *slot(d as u32))
     }
     /// What a closure of the present context has to hold for a node: a variable is looked up at once.
     #[inline(always)]
@@ -262,7 +359,11 @@ impl Kernel {
             return no("constant given the wrong number of universe levels");
         }
         let s = self.lv.sub(i.up, r.b);
-        *h = [c, s];
+        // the table stays for the run, and a node of the engine does not (the walk is asked about the file's; the audit
+        // build walks others)
+        if is_file(c) {
+            *h = [c, s]
+        }
         Ok(s)
     }
 
@@ -279,18 +380,44 @@ impl Kernel {
     /// shared.
     #[inline(always)]
     fn key(&self, r: &Rec, top: Top) -> u32 {
+        // the machine code asks the mask alone
+        #[cfg(audit)]
+        if (r.range == 0) != (r.mask == 0) {
+            limit("AUDIT: the mask and the range of a node differ")
+        }
+        // and reads the domain wanted off the type of the function wherever the type of an application is known
+        #[cfg(audit)]
+        if r.tag == APP && r.c != 0 {
+            let f = nd(r.a);
+            if f.tag != APP && f.tag != CONST || f.c == 0 || nd(f.c).tag != PI {
+                limit("AUDIT: the type of an application is known and that of its function is no function type")
+            }
+        }
         if r.range == 0 {
             return CLOSED;
         }
         let i = r.mask.trailing_zeros();
         #[cfg(audit)]
-        if top.0 != self.cl.chain.top() || r.range as usize > self.cl.chain.len() || i >= r.range as u32 {
+        if top.0 != self.cl.chain.top() || r.extent() as usize > self.cl.chain.len() || i >= r.extent() {
             limit("AUDIT: a variable outside the context")
+        }
+        #[cfg(audit)]
+        for i in [0, i] {
+            // the types beside the chain, which the machine code reads, are those of the cells
+            if self.cl.chain.dom(i) != self.cl.cells[self.cl.chain.var(i) as usize].dom {
+                limit("AUDIT: the type beside the chain is not the type of the cell")
+            }
         }
         // no test: i < range, and range <= depth for every node below an accepted root: no binder is made over a body
         // with a full range (heap.rs), so ranges are exact there, the root's is 0, and each binder on the way down
         // takes one off and has pushed its cell. The word in front of the first cell is NO_CELL, no stamp, all the same
-        unsafe { *top.0.sub(i as usize) }
+        #[cfg(audit)]
+        for i in [0, i, r.extent() - 1] {
+            if unsafe { *top.0.add(i as usize) } != self.cl.chain.var(i) {
+                limit("AUDIT: the chain and the chain the other way round differ")
+            }
+        }
+        unsafe { *top.0.add(i as usize) }
     }
     /// Where the chain ends now. It ends there again after every call that returns with yes.
     #[inline(always)]
@@ -303,6 +430,10 @@ impl Kernel {
     fn fresh(&self, n: u32, r: &Rec, top: Top) -> bool {
         debug_assert!(r.tag != CONST);
         let k = self.key(r, top);
+        self.unstamped(n, r, k) && self.unlike(n, r, k)
+    }
+    #[inline(always)]
+    fn unstamped(&self, n: u32, r: &Rec, k: u32) -> bool {
         let s = unsafe { &mut *stamp(n) };
         if *s == k {
             #[cfg(audit)]
@@ -311,7 +442,10 @@ impl Kernel {
         }
         let old = std::mem::replace(s, k);
         #[cfg(audit)]
-        walk_yes::stamped(n, old);
+        {
+            walk_both::stamped(n, old);
+            walk_yes::stamped(n, old)
+        }
         if old == 0 || r.range == 0 {
             return true;
         }
@@ -325,6 +459,8 @@ impl Kernel {
     #[cold]
     #[inline(never)]
     fn far_new(&self, n: u32) -> bool {
+        #[cfg(audit)]
+        walk_both::trace(&[6, n as u64]);
         let left = unsafe { &mut *std::ptr::addr_of_mut!(FAR_LEFT) };
         *left -= 1;
         if *left >= 0 || !is_file(n) {
@@ -347,8 +483,106 @@ impl Kernel {
         two(n, if i == NONE32 { CLOSED } else { self.cl.chain.var(i) })
     }
     /// The lowest loose variable of n from d on, NONE32: it has none.
-    #[inline(always)]
+    #[inline]
     fn low(&self, n: u32, d: u32) -> u32 {
+        #[cfg(not(audit))]
+        return self.low_from(n, d);
+        #[cfg(audit)]
+        {
+            let (i, all) = (self.low_from(n, d), self.low_all(n, d));
+            if i != all {
+                limit(&format!("AUDIT: the lowest variable of {n} from {d} on is {all}, by the mask {i}"))
+            }
+            i
+        }
+    }
+    /// `low` by the mask, as far as that says it.
+    ///
+    /// What a mask with F_WIDE says too much (heap.rs, `facts`; 63 is `MASK_BITS` - 1). (a) Every loose variable v has the bit min(v, 63). (b) A
+    /// bit p that is no loose variable is there because of a loose variable t > p, and all bits from p to min(t, 63)
+    /// are set. By induction: a variable of 64 or more sets bit 63, that is (b) with p = 63; an application joins; under
+    /// a binder p + 1 becomes p and t becomes t - 1, the bits between move with them, and where t - 1 is still 63 or
+    /// more the range of the body is above 64, so bit 63 is set again.
+    /// So a lowest bit below 63 whose neighbour above is clear is a variable, and none is lower.
+    #[inline]
+    fn low_from(&self, n: u32, d: u32) -> u32 {
+        let r = nd(n);
+        if r.bound_by(d) {
+            return NONE32;
+        }
+        if d < MASK_BITS {
+            let m = r.mask & u64::MAX << d;
+            let l = m & m.wrapping_neg();
+            // without F_WIDE the mask is exact; the last bit has no neighbour above, so it is no variable here
+            const ALL: u64 = u64::MAX >> (64 - MASK_BITS);
+            if r.flags & F_WIDE == 0 || l << 1 & !m & ALL != 0 {
+                return if m == 0 { NONE32 } else { l.trailing_zeros() };
+            }
+            let least = l.trailing_zeros();
+            if least < MASK_BITS - 1 && Self::in_spine(n, least) {
+                return least;
+            }
+            return self.low_search(n, d, least);
+        }
+        self.low_search(n, d, d)
+    }
+    /// Is i a loose variable of an argument of the spine n, or of what is at its head, by their masks alone (`low_from`:
+    /// a bit whose neighbour above is clear, or any bit of an exact mask)? No: nobody knows. i + 1 has a bit.
+    /// `low_search` asks again for each shorter spine, so only the last arguments are looked at.
+    #[inline(always)]
+    fn in_spine(mut n: u32, i: u32) -> bool {
+        let has = |x: u32| {
+            let r = nd(x);
+            r.mask >> i & 1 != 0 && (r.flags & F_WIDE == 0 || r.mask >> i & 2 == 0)
+        };
+        for _ in 0..32 {
+            if nd(n).tag != APP {
+                break;
+            }
+            if has(nd(n).b) {
+                return true;
+            }
+            n = nd(n).a
+        }
+        has(n) || matches!(nd(n).tag, LAM | PI) && has(nd(n).a)
+    }
+    /// `low_from` where the mask does not say it: none is lower than `least`, so whoever finds that one is done.
+    #[inline(never)]
+    fn low_search(&self, n: u32, d: u32, least: u32) -> u32 {
+        let r = nd(n);
+        if r.tag == BVAR {
+            return if r.a >= d { r.a } else { NONE32 };
+        }
+        if crate::engine::sp_now() < unsafe { SP_MIN } {
+            limit("too deep")
+        }
+        if let Some(&i) = kept().low.get(&two(n, d)) {
+            return i;
+        }
+        let part = |x: u32| self.low_from(x, d);
+        // under one more binder; variable 0 there is asked for by nobody
+        let under = |x: u32| match self.low_from(x, d + 1) {
+            NONE32 => NONE32,
+            i => i - 1,
+        };
+        let or = |i: u32, next: &dyn Fn() -> u32| if i == least { i } else { i.min(next()) };
+        let i = match r.tag {
+            APP => or(part(r.a), &|| part(r.b)),
+            LAM | PI => or(part(r.a), &|| under(r.b)),
+            LET => or(or(part(r.a), &|| part(r.b)), &|| under(r.c)),
+            PROJ => part(r.c),
+            _ => limit("a node with variables of a kind that has none"),
+        };
+        // true for the whole file, so it may stay from root to root; only its size is bounded
+        if kept().low.len() >= 1 << 20 {
+            kept().low.clear()
+        }
+        kept().low.insert(two(n, d), i);
+        i
+    }
+    /// `low` without what a wide mask says: the plain version, for the audit build.
+    #[cfg(audit)]
+    fn low_all(&self, n: u32, d: u32) -> u32 {
         let r = nd(n);
         if r.bound_by(d) {
             return NONE32;
@@ -361,37 +595,29 @@ impl Kernel {
         if r.tag == BVAR {
             return if r.a >= d { r.a } else { NONE32 };
         }
-        self.low_wide(n, d)
-    }
-    // Only wide composite expressions need the recursive frame and memo table.
-    #[inline(never)]
-    fn low_wide(&self, n: u32, d: u32) -> u32 {
-        let r = nd(n);
         if crate::engine::sp_now() < unsafe { SP_MIN } {
             limit("too deep")
         }
-        if let Some(&i) = kept().low.get(&two(n, d)) {
+        if let Some(&i) = kept().low_all.get(&two(n, d)) {
             return i;
         }
         // under one more binder; variable 0 there is asked for by nobody
-        let under = |x: u32| match self.low(x, d + 1) {
+        let under = |x: u32| match self.low_all(x, d + 1) {
             NONE32 => NONE32,
             i => i - 1,
         };
-        // No child can supply an eligible index below d.
-        let min_next = |i: u32, next: &dyn Fn() -> u32| if i == d { d } else { i.min(next()) };
         let i = match r.tag {
-            APP => min_next(self.low(r.a, d), &|| self.low(r.b, d)),
-            LAM | PI => min_next(self.low(r.a, d), &|| under(r.b)),
-            LET => min_next(min_next(self.low(r.a, d), &|| self.low(r.b, d)), &|| under(r.c)),
-            PROJ => self.low(r.c, d),
+            APP => self.low_all(r.a, d).min(self.low_all(r.b, d)),
+            LAM | PI => self.low_all(r.a, d).min(under(r.b)),
+            LET => self.low_all(r.a, d).min(self.low_all(r.b, d)).min(under(r.c)),
+            PROJ => self.low_all(r.c, d),
             _ => limit("a node with variables of a kind that has none"),
         };
         // true for the whole file, so it may stay from root to root; only its size is bounded
-        if kept().low.len() >= 1 << 20 {
-            kept().low.clear()
+        if kept().low_all.len() >= 1 << 20 {
+            kept().low_all.clear()
         }
-        kept().low.insert(two(n, d), i);
+        kept().low_all.insert(two(n, d), i);
         i
     }
     /// n was found well typed under the stamp `old`, another cell at its lowest loose variable. True: so it is under
@@ -401,46 +627,82 @@ impl Kernel {
     /// stays well typed.
     #[inline(never)]
     pub(crate) fn moved(&self, r: &Rec, old: u32, new: u32) -> bool {
+        moved_trace(old, new);
         if r.flags & F_WIDE != 0 {
             return false;
         }
+        self.moved_at(r, old, new)
+    }
+    /// `moved` for a node without F_WIDE: the two chains of cells side by side. `moved_c` is this function itself.
+    #[inline(always)]
+    pub(crate) fn moved_at(&self, r: &Rec, old: u32, new: u32) -> bool {
         tick(0);
         let cells = &self.cl.cells;
+        let base = cells.as_ptr() as *const u8;
         // the variables that matter; bit 0 is the pair of cells at hand
         let mut m = r.mask >> r.mask.trailing_zeros();
-        let (mut x, mut y) = (old, new);
-        // Rechecking a small open term costs less than following a long
-        // chain of dependent let values. Exhaustion means a cache miss.
+        // cells by their byte offset: 16 bytes each
+        let (mut x, mut y) = ((old as usize) << 4, (new as usize) << 4);
+        // Long dependent let chains can otherwise make every moved stamp
+        // scan the entire context. A miss just rechecks the node.
         let mut budget = 32;
         loop {
             if budget == 0 {
                 return false;
             }
             budget -= 1;
-            let (a, b) = (&cells[x as usize], &cells[y as usize]);
-            if m & 1 != 0 {
-                if a.dom != b.dom || a.val != b.val {
-                    return false;
+            if m & 1 == 0 {
+                // between two variables that matter nothing is compared but the cells
+                let mut k = m.trailing_zeros();
+                m >>= k;
+                loop {
+                    let (a, b) = (cell_at(base, cells, x), cell_at(base, cells, y));
+                    x = (a.next as usize) << 4;
+                    y = (b.next as usize) << 4;
+                    // the same cells from here on: yes
+                    if x == y {
+                        tick(1);
+                        return true;
+                    }
+                    if x == 0 || y == 0 {
+                        return false;
+                    }
+                    k -= 1;
+                    if k == 0 {
+                        break;
+                    }
                 }
-                let (d, v) = (nd(a.dom), nd(a.val));
-                if (d.flags | v.flags) & F_WIDE != 0 {
-                    return false;
-                }
-                m = m >> 1 | d.mask | v.mask;
-            } else {
-                m >>= 1;
             }
-            (x, y) = (a.next, b.next);
+            let (a, b) = (cell_at(base, cells, x), cell_at(base, cells, y));
+            // dom and val as one word
+            let w = unsafe { (a as *const Cell as *const u64).read_unaligned() };
+            if w != unsafe { (b as *const Cell as *const u64).read_unaligned() } {
+                return false;
+            }
+            let (dom, val) = (w as u32, (w >> 32) as u32);
+            let d = nd(dom);
+            let (mut flags, mut mask) = (d.flags, d.mask);
+            // val is 0 nearly always, and node 0's record is all zeros: a branch on it saves the load of its record
+            if val != 0 {
+                let v = nd(val);
+                flags |= v.flags;
+                mask |= v.mask;
+            }
+            if flags & F_WIDE != 0 {
+                return false;
+            }
+            m = m >> 1 | mask;
+            x = (a.next as usize) << 4;
+            y = (b.next as usize) << 4;
             // the same cells from here on, or nothing left to compare
             if x == y || m == 0 {
-                break;
+                tick(1);
+                return true;
             }
             if x == 0 || y == 0 {
                 return false;
             }
         }
-        tick(1);
-        true
     }
     /// Check n in the present context unless that was done.
     #[inline(always)]
@@ -481,13 +743,29 @@ impl Kernel {
     }
     #[inline(never)]
     fn enter(&mut self, n: u32, r: &Rec) -> W<()> {
+        // no caller of `enter` in the normal build passes an application: `see_at` takes those itself, and the
+        // machine code's `enter_c` is reached only for tags above APP
+        #[cfg(audit)]
         if r.tag == APP {
             return self.app(n);
         }
+        #[cfg(audit)]
+        walk_both::trace(&[1, n as u64]);
         self.stack()?;
         tick(2);
+        if r.tag == LAM || r.tag == PI {
+            // a nesting of domains takes the 128 bytes that it took before `binders` kept its state in registers
+            room!(2);
+            return self.binders(n, r);
+        }
+        // the last call, with the frame gone (`room!` in front of it would keep the frame): a nesting of projections
+        // takes the 128 bytes of `enter_slow` alone
+        self.enter_slow(n, r)
+    }
+    /// The nodes of `enter` that are rare: `let`, projection, literals, and a loose variable.
+    #[inline(never)]
+    fn enter_slow(&mut self, n: u32, r: &Rec) -> W<()> {
         match r.tag {
-            LAM | PI => self.binders(n, r),
             LET => {
                 self.binding(r)?;
                 self.see(r.c)?;
@@ -521,31 +799,195 @@ impl Kernel {
             _ => no("loose bound variable"),
         }
     }
-    /// A run of lambdas or of function types.
+    /// The type of variable i of the context, which has d variables, as it stands beside the chain. i is below d: it is a
+    /// variable of a node below an accepted root (`key`).
+    #[inline(always)]
+    fn dom_of(&self, d: usize, i: u32) -> u32 {
+        #[cfg(audit)]
+        if d != self.cl.chain.len() || self.cl.chain.dom(i) != self.cl.cells[self.cl.chain[d - 1 - i as usize] as usize].dom {
+            limit("AUDIT: the types beside the chain are not those of its cells")
+        }
+        unsafe { *(DOMS_AT as *const u32).add(DEPTH - d + i as usize) }
+    }
+    /// A run of lambdas or of function types: the loop keeps its state in locals (the depth, the place of the
+    /// innermost cell, the last cell) and pushes by hand. The length of the chain is written once a
+    /// binder, before the first call that reads it. The domain is decided by its tag first: a sort, a variable, a
+    /// constant with a type known, a clean node need no visit; a variable's type is read off `DOMS`; the rest is out
+    /// of line.
+    #[inline(always)]
     fn binders(&mut self, n: u32, mut r: &Rec) -> W<()> {
         let _ = n;
         let d0 = self.cl.chain.len();
         let tag = r.tag;
+        let mut d = d0;
+        let mut top = self.cl.chain.top() as *mut u32;
+        let mut last: usize = if d0 == 0 { 0 } else { self.cl.chain[d0 - 1] as usize };
+        let mut b_id = r.b;
         loop {
-            self.see(r.a)?;
-            self.is_type(r.a)?;
-            self.cl.push(r.a, 0);
-            let b = nd(r.b);
+            let a = r.a;
+            b_id = r.b;
+            let ra = nd(a);
+            let ta = ra.tag;
+            if ta == APP {
+                // an application: no visit when clean, else `fresh` then `app`; a type when its `c` is a sort
+                if ra.flags & F_CLEAN == 0 || asks!(self) {
+                    if self.fresh(a, ra, Top(top)) {
+                        #[cfg(audit)]
+                        let clean = ra.flags & F_CLEAN != 0;
+                        #[cfg(not(audit))]
+                        let clean = false;
+                        if clean {
+                            #[cfg(audit)]
+                            self.see_clean(a, ra)?;
+                        } else {
+                            self.app(a)?
+                        }
+                    }
+                }
+                let t = ra.c;
+                if nd(t).tag != SORT {
+                    self.is_type_slow(a)?;
+                }
+            } else if ta == SORT || ta == PI {
+                // a sort needs no visit and is a type; a product is walked (and is a type)
+                if ta == PI && (ra.flags & F_CLEAN == 0 || asks!(self)) {
+                    if self.fresh(a, ra, Top(top)) {
+                        #[cfg(audit)]
+                        let clean = ra.flags & F_CLEAN != 0;
+                        #[cfg(not(audit))]
+                        let clean = false;
+                        if clean {
+                            #[cfg(audit)]
+                            self.see_clean(a, ra)?;
+                        } else {
+                            self.enter(a, ra)?
+                        }
+                    }
+                }
+            } else if ta == BVAR {
+                // a variable: no visit; a type when its domain in `DOMS` is a sort (one load, not chain, cell, dom)
+                // a variable of a node below an accepted root is below the depth (`key`): the index is inside
+                let t = self.dom_of(d, ra.a);
+                if nd(t).tag != SORT {
+                    self.is_type_slow(a)?;
+                }
+            } else if ta == CONST {
+                if ra.c == 0 && (ra.flags & F_CLEAN == 0 || asks!(self)) {
+                    self.const_sub(a)?;
+                }
+                let t = ra.c;
+                if nd(t).tag != SORT {
+                    self.is_type_slow(a)?;
+                }
+            } else {
+                // a lambda, a `let`, a projection, a literal: a clean node needs no visit; else `fresh` then `enter`
+                if ra.flags & F_CLEAN == 0 || asks!(self) {
+                    if self.fresh(a, ra, Top(top)) {
+                        #[cfg(audit)]
+                        let clean = ra.flags & F_CLEAN != 0;
+                        #[cfg(not(audit))]
+                        let clean = false;
+                        if clean {
+                            #[cfg(audit)]
+                            self.see_clean(a, ra)?;
+                        } else {
+                            self.enter(a, ra)?
+                        }
+                    }
+                }
+                self.is_type_slow(a)?;
+            }
+            // as `push`: the audit build walks made-up terms, too, whose nodes are the engine's
+            #[cfg(all(any(tiny, narrow, alike_judge), not(audit)))]
+            if !is_file(a) {
+                limit("AUDIT: a cell whose type or value is no node of the file")
+            }
+            // push(a, 0) by hand: `KIDS` of the last cell, (dom, val) as one 8-byte word with (dom, 0), chain,
+            // `DOMS` and slot; only the miss calls `intern`
+            // cell 0 is all zeros and a node of the file has an id from NU up (the engine's from E0), so a miss
+            // (`id == 0`) fails the compare as it stands: no test of `id` is needed
+            let id = unsafe { *(KIDS_AT as *const u32).add(last) };
+            let id = if unsafe { *(CELLS_AT as *const u64).add((id as usize) << 1) } == a as u64 {
+                id
+            } else {
+                self.cl.intern_c(a, last as u32)
+            };
+            d += 1;
+            if d >= DEPTH {
+                limit("too many open binders");
+            }
+            unsafe {
+                *(CHAIN_AT as *mut u32).add(d - 1) = id;
+                // the chain the other way round, and `DOMS` beside it (a constant offset from `DOWN_AT`): the same index
+                top = top.wrapping_sub(1);
+                *top = id;
+                *(top.wrapping_byte_add(DOMS_AT - DOWN_AT) as *mut u32) = a;
+                *(SLOTS as *mut [u32; 2]).add(d - 1) = [0, (d - 1) as u32];
+            }
+            last = id as usize;
+            self.cl.chain.set_len(d);
+            let b = nd(b_id);
             if b.tag != tag {
                 break;
             }
-            if b.flags & F_CLEAN != 0 && !asks!(self) || !self.fresh(r.b, b, self.top()) {
-                self.cl.chain.truncate(d0);
+            if b.flags & F_CLEAN != 0 && !asks!(self) || !self.fresh(b_id, b, Top(top)) {
+                self.cl.chain.set_len(d0);
                 return Ok(());
             }
             r = b;
         }
-        self.see(r.b)?;
-        if tag == PI {
-            self.is_type(r.b)?
+        // the body of the last binder: its tag and record are at hand (`b`), so the visit and the question are
+        // decided without looking it up again
+        let b = nd(b_id);
+        let bt = b.tag;
+        if bt > SORT && !(bt == CONST && b.c != 0) && !(b.flags & F_CLEAN != 0 && !asks!(self)) {
+            if bt == CONST {
+                self.const_sub(b_id)?;
+            } else if self.fresh(b_id, b, Top(top)) {
+                #[cfg(audit)]
+                let clean = b.flags & F_CLEAN != 0;
+                #[cfg(not(audit))]
+                let clean = false;
+                if clean {
+                    #[cfg(audit)]
+                    self.see_clean(b_id, b)?;
+                } else if bt == APP {
+                    self.app(b_id)?
+                } else {
+                    self.enter(b_id, b)?
+                }
+            }
         }
-        self.cl.chain.truncate(d0);
+        if tag == PI {
+            let ok = if bt == APP || bt == CONST {
+                nd(b.c).tag == SORT
+            } else if bt == SORT || bt == PI {
+                true
+            } else if bt == BVAR {
+                // a variable of a node below an accepted root is below the depth (`key`): the index is inside
+                let t = self.dom_of(d, b.a);
+                nd(t).tag == SORT
+            } else {
+                false
+            };
+            if !ok {
+                self.is_type_slow(b_id)?;
+            }
+        }
+        self.cl.chain.set_len(d0);
         Ok(())
+    }
+    /// The audit build walks a node marked clean all the same: the judge of `pair_block`.
+    #[cfg(audit)]
+    #[inline(always)]
+    fn see_clean(&mut self, n: u32, r: &Rec) -> W<()> {
+        match self.enter(n, r) {
+            Err(e) => match *e {
+                Stop::Reject(m) => limit(&format!("AUDIT: node {n} is marked clean, but: {m}")),
+                e => Err(e.into()),
+            },
+            x => x,
+        }
     }
     /// The type and the value of a `let`; its variable is open afterwards.
     fn binding(&mut self, r: &Rec) -> W<()> {
@@ -559,11 +1001,28 @@ impl Kernel {
     /// settled that needs no type at hand: arguments whose check was settled when they were read (`F_ARG`) or is by a
     /// program (`pair_var`). A function whose own check is settled needs no stamp: what is left of it is its argument
     /// and its function, which have stamps.
+    #[cfg(not(any(audit, plainapp)))]
+    #[inline(always)]
+    fn app(&mut self, n: u32) -> W<()> {
+        match unsafe { walk_app::lke_app(self, n, self.cl.chain.top()) } {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+    /// The same in plain code: what `walk_app.rs` must do, and what the audit build runs.
+    #[cfg(any(audit, plainapp))]
     #[inline(never)]
     fn app(&mut self, n: u32) -> W<()> {
+        #[cfg(audit)]
+        if walk_both::by_hand() {
+            return unsafe { walk_app::lke_app(self, n, self.cl.chain.top()) }.map_or(Ok(()), Err);
+        }
         self.stack()?;
         tick(2);
-        let mut open = [std::mem::MaybeUninit::<u32>::uninit(); RUN];
+        #[cfg(not(audit))]
+        let (mut open, run) = ([0u32; RUN], RUN);
+        #[cfg(audit)]
+        let (mut open, run) = (vec![0u32; RUN], walk_both::run());
         let (mut k, mut m) = (0, n);
         let top = self.top();
         loop {
@@ -577,7 +1036,11 @@ impl Kernel {
                 let x = self.audit_var(r, x);
                 x.tag != BVAR || !self.pair_var(r, x.a)
             } {
-                open[k & (RUN - 1)].write(m);
+                #[cfg(audit)]
+                if k == open.len() {
+                    open.push(0)
+                }
+                open[if cfg!(audit) { k } else { k & (RUN - 1) }] = m;
                 k += 1;
             }
             let f = r.a;
@@ -591,88 +1054,103 @@ impl Kernel {
             if q.flags & F_CLEAN != 0 && !asks!(self) || q.flags & F_ARG == 0 && !self.fresh(f, q, top) {
                 break;
             }
-            if k == RUN {
+            if k == run {
                 self.app(f)?;
                 break;
             }
             m = f;
         }
         if k != 0 {
-            // Every increment of k follows a write at that index. We stop
-            // before a further iteration once k reaches RUN.
-            self.arguments(n, unsafe { open[..k].assume_init_ref() })
+            self.arguments(&open[..k])
         } else {
             Ok(())
         }
     }
-    /// The arguments of n's spine that are not settled, outermost first: `list` has the applications. Each argument is
-    /// walked unless it is a lambda, which is walked with the type it must have at hand, and has the type the function
-    /// wants.
+    /// The arguments of one spine that are not settled, outermost first: `list` has the applications.
+    #[cfg(any(audit, plainapp))]
     #[inline(never)]
-    fn arguments(&mut self, n: u32, list: &[u32]) -> W<()> {
+    fn arguments(&mut self, list: &[u32]) -> W<()> {
         let mark = self.mark();
         let mut s = Spine { args: 0, done: 0, run: cl(0, 0), fun: cl(0, 0) };
-        let top = self.top();
         for &m in list.iter().rev() {
-            let r = nd(m);
-            let a = nd(r.b);
-            let under = a.tag == LAM || a.tag == LET;
-            if !under {
-                self.see_at(r.b, top)?
-            }
-            // one of the two types is not read off a constant: it may be a node of the context. `done` stays behind:
-            // what `s` knows is not used for the next one
-            if a.tag == APP && (r.c == 0 || a.c == 0) || (a.tag == CONST || a.tag == BVAR) && r.c == 0 {
-                if self.pair_more(m) {
-                    // a lambda at the head goes on being read as one; the type of the whole function is not wanted for
-                    // the next argument
-                    let g = if nd(r.a).tag == LAM {
-                        cl(r.a, self.cl.here())
-                    } else if s.done == r.a {
-                        s.fun
-                    } else {
-                        cl(0, 0)
-                    };
-                    if m != n && g.n != 0 && nd(g.n).tag == LAM {
-                        s.fun = self.apply(g, r.b);
-                        s.run = cl(0, 0);
-                        s.done = m;
-                    }
-                    continue;
-                }
-            }
-            let f = nd(r.a);
-            let td = if f.tag == APP || f.tag == CONST { f.c } else { 0 };
-            if td != 0 && nd(td).tag == PI {
-                // the common case: the domain is read off the type of the constant at the head
-                let d = nd(td).a;
-                let t = if bare(d) {
-                    cl(d, 0)
-                } else {
-                    if s.args == 0 {
-                        s.args = self.spine_env(nd(n).a)?
-                    }
-                    let o = *env(s.args);
-                    let (e, _) = self.cl.new_env(0, o.ls);
-                    unsafe { *env_at(e) = Env { off: o.off, len: nargs(r.a) as u32, ls: o.ls, pad: 0 } }
-                    cl(d, e)
-                };
-                s.run.n = 0;
-                s.fun.n = 0;
-                if under {
-                    self.has_type_under(r.b, t)?
-                } else {
-                    let mark = self.mark();
-                    self.fits(r.b, t)?;
-                    self.release(mark);
-                }
-            } else {
-                self.argument(r, under, m != n, &mut s)?;
-            }
-            s.done = m;
+            self.argument_at(list[0], m, &mut s)?
         }
         self.release(mark);
         Ok(())
+    }
+    /// One of them: the argument of m; `last` is the outermost of these applications. It is walked unless it is a lambda,
+    /// which is walked with the type it must have at hand, and has the type the function wants. The front: the argument
+    /// is visited and `pair_more` asked; what is rare lies behind it, in functions of its own.
+    #[inline(always)]
+    fn argument_at(&mut self, last: u32, m: u32, s: &mut Spine) -> W<()> {
+        let r = nd(m);
+        let a = nd(r.b);
+        let under = a.tag == LAM || a.tag == LET;
+        if !under {
+            self.see(r.b)?
+        }
+        // one of the two types is not read off a constant: it may be a node of the context. `done` stays behind: what
+        // `s` knows is not used for the next one
+        if a.tag == APP && (r.c == 0 || a.c == 0) || (a.tag == CONST || a.tag == BVAR) && r.c == 0 {
+            if self.pair_more(r, a) {
+                // a lambda at the head goes on being read as one; the type of the whole function is not wanted for the
+                // next argument
+                let g = if nd(r.a).tag == LAM {
+                    cl(r.a, self.cl.here())
+                } else if s.done == r.a {
+                    s.fun
+                } else {
+                    cl(0, 0)
+                };
+                if m != last && g.n != 0 && nd(g.n).tag == LAM {
+                    self.argument_lam(g, r.b, m, s);
+                }
+                return Ok(());
+            }
+        }
+        let f = nd(r.a);
+        let td = if f.tag == APP || f.tag == CONST { f.c } else { 0 };
+        if td != 0 && nd(td).tag == PI {
+            self.argument_domain(last, m, s, under, td)
+        } else {
+            self.argument(r, under, m != last, s)?;
+            s.done = m;
+            Ok(())
+        }
+    }
+    /// The lambda at the head of the spine, after `pair_more` said yes: the next argument is read with its body.
+    #[inline(never)]
+    fn argument_lam(&mut self, g: Cl, a: u32, m: u32, s: &mut Spine) {
+        s.fun = self.apply(g, a);
+        s.run = cl(0, 0);
+        s.done = m;
+    }
+    /// The common case: the domain is read off the type of the constant at the head. One environment serves all of
+    /// them: the arguments of the outermost function lie in it, and how many there are is written anew for each.
+    /// Nobody keeps the number of an environment longer than the check it was made for: numbers are given out again
+    /// after `release`.
+    #[inline(always)]
+    fn argument_domain(&mut self, last: u32, m: u32, s: &mut Spine, under: bool, td: u32) -> W<()> {
+        let r = nd(m);
+        let d = nd(td).a;
+        let t = if bare(d) {
+            cl(d, 0)
+        } else {
+            if s.args == 0 {
+                s.args = self.spine_env(nd(last).a)?
+            }
+            unsafe { (*env_at(s.args)).len = nargs(r.a) as u32 }
+            cl(d, s.args)
+        };
+        // what `s` knows of the function is not read again: `done` is no function of what follows
+        if under {
+            self.has_type_under(r.b, t)
+        } else {
+            let mark = self.mark();
+            self.fits(r.b, t)?;
+            self.release(mark);
+            Ok(())
+        }
     }
     /// The argument of the application r where the head's type does not show what the function wants. `more`: another
     /// argument follows. A lambda, which is walked, says itself what it takes: its own type, for which all below it
@@ -755,7 +1233,21 @@ impl Kernel {
         self.release(mark);
         Ok(())
     }
+    #[cfg(not(any(audit, plainapp)))]
+    #[inline(always)]
+    fn has_type_under(&mut self, n: u32, t: Cl) -> W<()> {
+        match unsafe { walk_app::lke_under(self, n, self.cl.chain.top(), two(t.n, t.e)) } {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+    /// n, a lambda or a `let`, has the type t. The same in plain code.
+    #[cfg(any(audit, plainapp))]
     fn has_type_under(&mut self, mut n: u32, mut t: Cl) -> W<()> {
+        #[cfg(audit)]
+        if walk_both::by_hand() {
+            return unsafe { walk_app::lke_under(self, n, self.cl.chain.top(), two(t.n, t.e)) }.map_or(Ok(()), Err);
+        }
         let d0 = self.cl.chain.len();
         let mark = self.mark();
         loop {
@@ -771,16 +1263,11 @@ impl Kernel {
                 }
                 self.equal(cl(r.a, self.cl.here()), cl(q.a, p.e))?;
                 self.cl.push(r.a, 0);
-                t = cl(q.b, self.under(p.e, d));
+                t = cl(q.b, self.under_own(p.e, d, p.e >= mark.1));
                 n = r.b;
             } else if r.tag == LET {
                 self.stack()?;
-                // walked in this context: so its value has its type
-                if self.fresh(n, r, self.top()) {
-                    self.binding(r)?
-                } else {
-                    self.cl.push(r.a, r.b);
-                }
+                self.under_let(n, r)?;
                 n = r.c;
             } else {
                 break;
@@ -792,8 +1279,20 @@ impl Kernel {
         self.release(mark);
         Ok(())
     }
+    /// n, a `let`, whose type is at hand: its variable is open afterwards.
+    #[inline(always)]
+    fn under_let(&mut self, n: u32, r: &Rec) -> W<()> {
+        // walked in this context: so its value has its type
+        if self.fresh(n, r, self.top()) {
+            self.binding(r)
+        } else {
+            self.cl.push(r.a, r.b);
+            Ok(())
+        }
+    }
     /// n, walked and no lambda or `let`, has the type t.
-    #[inline]
+    // out of line, as the compiler had it: it stands in the frames of its callers otherwise, bytes of stack a turn
+    #[inline(never)]
     fn fits(&mut self, n: u32, t: Cl) -> W<()> {
         let r = nd(n);
         // a type: its sort is compared at once
@@ -835,16 +1334,19 @@ impl Kernel {
         let t = match r.tag {
             SORT | PI => return Ok(()),
             APP | CONST => r.c,
-            BVAR => self.cl.cells[self.cl.chain[self.cl.chain.len() - 1 - r.a as usize] as usize].dom,
+            BVAR => self.dom_of(self.cl.chain.len(), r.a),
             _ => 0,
         };
-        if t != 0 && nd(t).tag == SORT {
+        // node 0 is all zeros: its tag is NIL, not SORT, so `t == 0` falls through to the slow way as it stands
+        if nd(t).tag == SORT {
             return Ok(());
         }
         self.is_type_slow(n)
     }
     #[inline(never)]
     fn is_type_slow(&mut self, n: u32) -> W<()> {
+        #[cfg(audit)]
+        walk_both::trace(&[4, n as u64]);
         let m = self.mark();
         let t = self.type_of(n)?;
         if self.to_sort(t)?.is_none() {
@@ -928,7 +1430,7 @@ impl Kernel {
     #[inline(always)]
     fn type_of_var(&self, r: &Rec) -> Cl {
         let p = self.cl.chain.len() - 1 - r.a as usize;
-        let t = self.cl.cells[self.cl.chain[p] as usize].dom;
+        let t = self.dom_of(self.cl.chain.len(), r.a);
         cl(t, if bare(t) { 0 } else { ctx_env(p) })
     }
     /// The type of n, walked in the present context.
@@ -976,7 +1478,7 @@ impl Kernel {
         }
         // files older than format 3.2.0 have no such flag: asked below, where the type of x is known
         let old = info.flags & I_PROJ == 0;
-        if old && self.format_320 || info.ind == 0 {
+        if old && self.format_320 || info.nm == 0 {
             return no("projection of a type without projections");
         }
         let c = inf(info.ind);
@@ -987,6 +1489,8 @@ impl Kernel {
             return no("projection index out of range");
         }
         let np = info.np as usize;
+        // `type_of` asks at an application alone, and here a projection of a projection comes back
+        crate::tables::deep();
         let mut t = self.type_of(x)?;
         t = self.core(t);
         let direct = |t: Cl| t.n != 0 && nargs(t.n) == np && nd(nd(t.n).head).tag == CONST && nd(nd(t.n).head).a == s;
@@ -1063,6 +1567,11 @@ impl Kernel {
         self.to_tag(t, PI)
     }
     fn to_tag(&mut self, t: Cl, tag: u8) -> W<Option<Cl>> {
+        #[cfg(audit)]
+        {
+            walk_both::trace(&[5, tag as u64]);
+            walk_both::trace_cl(t)
+        }
         let t = self.core(t);
         let r = nd(t.n);
         if r.tag == tag {
@@ -1113,28 +1622,136 @@ impl Kernel {
         }
         x.n == y.n && (x.e == y.e || x.n != 0 && bare(x.n))
     }
+    /// The machine code and the plain version give the same key and the same answer.
+    #[cfg(any(audit, ask_both))]
+    fn ask_both(&mut self, x: u64, y: u64, key: &Key, at: usize) {
+        let mut k: Key = Key([const { std::mem::MaybeUninit::zeroed() }; WORDS + STRIDE]);
+        let a = unsafe { self.question(x, y, &mut k) };
+        let same = if a.is_null() {
+            at == 0
+        } else {
+            let n = k.words()[2] as usize >> 32 & 31;
+            (at == YES) == unsafe { alike(&k, a) } && (at == YES || at == a as usize) && k.words()[..n] == key.words()[..n]
+        };
+        if !same {
+            let s = format!(
+                "AUDIT: the question by machine code and by the plain version: {x:x} {y:x}: {at:x} {:x?}, plain {a:?} {:x?}",
+                key.words(),
+                k.words()
+            );
+            if cfg!(audit) {
+                limit(&s)
+            }
+            eprintln!("{s}");
+            std::process::exit(3)
+        }
+        unsafe {
+            ASKS[(at == YES) as usize + 2 * (at == 0) as usize] += 1;
+            #[cfg(ask_both)]
+            if ASKS[0].is_power_of_two() && at > 1 {
+                eprintln!("ASK new {}, yes {}, no key {}", ASKS[0], ASKS[1], ASKS[2])
+            }
+        }
+    }
     #[inline(never)]
     fn equal_slow(&mut self, x: u64, y: u64) -> W<()> {
-        let (x, y) = (cl(x as u32, (x >> 32) as u32), cl(y as u32, (y >> 32) as u32));
-        let mut key: Key = [0; WORDS];
-        let at = if self.question(x, y, &mut key) {
-            #[cfg(audit)]
-            self.audit_question(x, y, &key);
-            let at = place(&key);
-            if alike(&key, at) {
-                #[cfg(audit)]
-                self.audit_eq("asked before", x, y);
-                if !asks!(self) {
-                    return Ok(());
+        #[cfg(audit)]
+        {
+            walk_both::trace(&[2, self.cl.chain.len() as u64]);
+            walk_both::trace_cl(cl(x as u32, (x >> 32) as u32));
+            walk_both::trace_cl(cl(y as u32, (y >> 32) as u32))
+        }
+        // Compare exact slot identities (including each slot's environment)
+        // and level substitutions before doing any work on a cache key.
+        if !self.ex.watch && !cfg!(flow_attack) && unsafe { Self::same_inputs(x, y) } {
+            self.audit_eq("same closure inputs", word_cl(x), word_cl(y));
+            if !asks!(self) {
+                return Ok(());
+            }
+        }
+        // The key lies at a fixed address (`walk_ask::KEY`): `equal_slow` is not entered again between the question and
+        // `keep`. It is called by `equal` and by the visit's machine code alone, and what runs in between (`walk_eq`,
+        // `conv` and below) calls of the walk only `type_of`, `level_of` and what these need, none of which compares.
+        // `--cfg ask_both` holds that to every question; the audit build's judge does walk in between and puts the key back.
+        #[cfg(any(audit, ask_both))]
+        let key: &mut Key = unsafe { &mut *std::ptr::addr_of_mut!(walk_ask::KEY) };
+        // null: a question without a key
+        #[cfg(not(audit))]
+        let at = {
+            let at = unsafe {
+                if cfg!(any(ask_both, flow_attack, tiny)) || self.ex.watch || might_repeat(x, y) {
+                    lke_ask(self, x, y)
+                } else { 0 }
+            };
+            #[cfg(ask_both)]
+            self.ask_both(x, y, key, at);
+            if at == YES {
+                if self.ex.watch {
+                    self.look_at(word_cl(x), word_cl(y))
+                }
+                return Ok(());
+            }
+            at as *mut Asked
+        };
+        #[cfg(audit)]
+        let at = {
+            // it looks at all words
+            key.0.fill(std::mem::MaybeUninit::zeroed());
+            if !self.audit_skip() {
+                let at = unsafe { lke_ask(self, x, y) };
+                self.ask_both(x, y, key, at)
+            }
+            let at = unsafe { self.question(x, y, key) };
+            if !at.is_null() {
+                self.audit_question(word_cl(x), word_cl(y), key.words());
+                if unsafe { alike(key, at) } {
+                    self.audit_eq("asked before", word_cl(x), word_cl(y));
+                    if !asks!(self) {
+                        if self.ex.watch {
+                            self.look_at(word_cl(x), word_cl(y))
+                        }
+                        return Ok(());
+                    }
                 }
             }
-            Some(at)
-        } else {
-            None
+            at
         };
-        let m = self.mark();
+        #[cfg(any(audit, ask_both))]
+        let asked = key.words();
+        let (x, y) = (word_cl(x), word_cl(y));
+        const _: () = {
+            assert!(std::mem::offset_of!(Clos, stop) == 0);
+            assert!(std::mem::offset_of!(Clos, etop) == 4);
+        };
+        // Same cursor pair as mark/release, saved as a single word.
+        let m = unsafe { std::ptr::addr_of!(self.cl).cast::<u64>().read_unaligned() };
         tick(4);
-        let yes = self.walk_eq(x, y);
+        unsafe { OWED = 0; }
+        let mut yes = self.walk_eq(x, y);
+        if !yes && unsafe { OWED != 0 } && !self.cl.full && !self.ex.watch {
+            // Ordinary conversion in the current context, before the
+            // walk's scratch environments are released. On a negative
+            // result, conversion at the root may still prove equality.
+            let count = unsafe { OWED };
+            for i in 0..count {
+                let [u, v] = unsafe { PENDING[i as usize] };
+                match self.conv(word_cl(u), word_cl(v)) {
+                    Ok(true) => yes = true,
+                    Ok(false) => { yes = false; break; }
+                    Err(e) => {
+                        unsafe { std::ptr::addr_of_mut!(self.cl).cast::<u64>().write_unaligned(m) };
+                        return Err(e.into());
+                    }
+                }
+            }
+            #[cfg(check_defer)]
+            if yes {
+                if !self.conv(x, y)? {
+                    limit("AUDIT: congruence with an outstanding premise")
+                }
+                unsafe { VERIFY_PENDING += 1; }
+            }
+        }
         walk_eq::pairs(yes);
         #[cfg(audit)]
         if !walk_yes::inside() {
@@ -1142,174 +1759,83 @@ impl Kernel {
         }
         if yes {
             self.audit_eq("walk", x, y);
-            if let Some(at) = at {
-                *at = key
+            #[cfg(any(audit, ask_both))]
+            unsafe { walk_ask::unchanged(&asked) }
+            unsafe { keep(at) }
+            unsafe { std::ptr::addr_of_mut!(self.cl).cast::<u64>().write_unaligned(m) };
+            if self.ex.watch {
+                self.look_at(x, y)
             }
-            self.release(m);
             return Ok(());
         }
-        self.release(m);
+        unsafe { std::ptr::addr_of_mut!(self.cl).cast::<u64>().write_unaligned(m) };
         #[cfg(walkonly)]
         return if walk_eq::count_only() { Ok(()) } else { no(MISMATCH) };
         #[allow(unreachable_code)]
         let r = self.conv(x, y);
-        self.release(m);
+        unsafe { std::ptr::addr_of_mut!(self.cl).cast::<u64>().write_unaligned(m) };
         if !r? {
             return no(MISMATCH);
         }
-        if let Some(at) = at {
-            *at = key
+        #[cfg(any(audit, ask_both))]
+        unsafe { walk_ask::unchanged(&asked) }
+        unsafe { keep(at) }
+        if self.ex.watch {
+            self.look_at(x, y)
         }
         Ok(())
     }
-
-    // ---------------------------------------------------------------------------------------- questions met again
-    /// Writes the question "are x and y equal", two closures of the present context, into `key`: equal words are the
-    /// same question, whatever the context is. A file node read in the context is written as itself and the cell at its
-    /// lowest loose variable: the cell says what is below it and how deep it lies, so it says what each variable of the
-    /// node is (the same words as in `STAMPS`). An environment is written as its levels and those of its slots that the
-    /// node reads. False: too long, or an environment in an environment.
-    #[inline(always)]
-    fn question(&self, x: Cl, y: Cl, key: &mut Key) -> bool {
-        // the nodes named, or-ed together
-        let mut all = 0;
-        let mut n = HEAD;
-        let Some((i, a)) = self.half(x, key, &mut n, &mut all) else { return false };
-        let Some((j, b)) = self.half(y, key, &mut n, &mut all) else { return false };
-        // the engine's nodes keep their numbers for one era; those of the file have lower numbers
-        let era = if all >= E0 { self.ex.era } else { 0 };
-        if era >> 29 != 0 {
-            return false;
-        }
-        key[0] = two(x.n, a);
-        key[1] = two(y.n, b);
-        key[2] = two(era << 2 | (i as u32) << 1 | j as u32, n as u32);
-        true
-    }
-    /// One side: whether it is read in an environment, and the word beside its node: the substitution of that
-    /// environment, or the cell.
-    #[inline(always)]
-    fn half(&self, x: Cl, key: &mut Key, n: &mut usize, all: &mut u32) -> Option<(bool, u32)> {
-        // Environment IDs are multiples of EU. Zero and all context IDs form a prefix.
-        if x.e <= ctx_env(DEPTH) || x.n == 0 {
-            let v = self.word([x.n, x.e], all);
-            return if v == NONE { None } else { Some((false, (v >> 32) as u32)) };
-        }
-        let r = nd(x.n);
-        let mut m = r.mask;
-        if r.flags & F_WIDE != 0 || *n + m.count_ones() as usize > WORDS {
-            return None;
-        }
-        *all |= x.n;
-        let v = env(x.e);
-        // not wide: the range is at most 64 and the mask exact, so each bit is a variable of x.n; a closure's
-        // environment has them all
-        #[cfg(audit)]
-        if r.range as u32 > v.len {
-            limit("AUDIT: a variable outside its environment")
-        }
-        let last = v.off + v.len - 1;
-        while m != 0 {
-            let v = self.word(*slot(last - m.trailing_zeros()), all);
-            m &= m - 1;
-            if v == NONE {
-                return None;
-            }
-            // there is room for all of them
-            unsafe { *key.get_unchecked_mut(*n) = v }
-            *n += 1;
-        }
-        Some((true, if r.flags & F_LP != 0 { v.ls } else { 0 }))
-    }
-    /// A slot: (0, the variable's cell), (closed node, 0) or (open node, the cell at its lowest loose variable).
-    #[inline(always)]
-    fn word(&self, [n, e]: [u32; 2], all: &mut u32) -> u64 {
-        let r = nd(n);
-        *all |= n;
-        let len = self.cl.chain.len() as u32;
-        let at = if r.range != 0 {
-            // variable i of the first cells; any other environment has a higher number
-            let l = ctx_len(e);
-            if l > len {
-                return NONE;
-            }
-            l.wrapping_sub(1 + r.mask.trailing_zeros())
-        } else if n != 0 {
-            return if r.flags & F_LP != 0 && env(e).ls != 0 { NONE } else { n as u64 };
-        } else {
-            e
-        };
-        if at >= len {
-            return NONE;
-        }
-        two(n, self.cl.chain[at as usize])
-    }
 }
 
-/// A question: two nodes with a word each, what kinds the two words are and the length; then slots, a node and a cell
-/// in each word; zeros.
-const HEAD: usize = 3;
-// Keep an entire key in one 64-byte cache line. Longer questions
-// take the uncached path in equal_slow. No payload is truncated.
-const WORDS: usize = 8;
-type Key = [u64; WORDS];
 /// No variable, no node.
 const NONE32: u32 = u32::MAX;
-/// No word: no cell has this number.
-const NONE: u64 = u64::MAX;
+/// The trace of `moved` and `moved_c`, in one place: the audit build and `visit_trace.sh` read it here.
+#[inline(always)]
+fn moved_trace(old: u32, new: u32) {
+    #[cfg(audit)]
+    walk_both::trace(&[3, two(old, new)]);
+}
+/// The cell at byte offset `x` of the table: its id comes from `push`, and cells are never dropped, so it is inside
+/// the table.
+#[inline(always)]
+fn cell_at<'a>(base: *const u8, cells: &'a [Cell], x: usize) -> &'a Cell {
+    #[cfg(audit)]
+    {
+        let _ = base;
+        &cells[x >> 4]
+    }
+    #[cfg(not(audit))]
+    {
+        let _ = cells;
+        unsafe { &*(base.add(x) as *const Cell) }
+    }
+}
 #[inline(always)]
 fn two(a: u32, b: u32) -> u64 {
     a as u64 | (b as u64) << 32
 }
-const PLACES: usize = if cfg!(tiny) { 2 } else { 1 << 20 };
-/// Questions of this run that were answered with yes; all zero: none (a question has a length). An entry is compared
-/// whole.
-#[repr(align(64))]
-struct AlignedKeys([Key; PLACES]);
-static mut ASKED: AlignedKeys = AlignedKeys([[0; WORDS]; PLACES]);
 #[inline(always)]
-fn place(key: &Key) -> &'static mut Key {
-    // Every occupied word must match, including the length and era.
-    use std::arch::x86_64::_mm_crc32_u64;
-    // Fold the padded halves before hashing. Even if two different
-    // questions select the same bucket, alike checks every occupied word.
-    let mut h = 0;
-    for i in 0..4 {
-        h = unsafe { _mm_crc32_u64(h, key[i] ^ key[i + 4]) };
-    }
-    unsafe { &mut *std::ptr::addr_of_mut!(ASKED.0[h as usize & (PLACES - 1)]) }
+fn word_cl(x: u64) -> Cl {
+    cl(x as u32, (x >> 32) as u32)
 }
-#[inline(always)]
-fn alike(a: &Key, b: &Key) -> bool {
-    // The first four words include the length. Both keys are zero-padded,
-    // so once this group matches a short question has no remaining payload.
-    if a[..4] != b[..4] {
-        return false;
+#[cfg(any(audit, ask_both))]
+static mut ASKS: [u64; 3] = [0; 3];
+/// The test builds: the nodes that the walk and the comparison keep for the whole run; `now`: the present era, in which no
+/// question was asked yet (gone.rs).
+#[cfg(any(audit, tiny))]
+pub fn nodes_that_stay(now: u32, one: &mut dyn FnMut(&'static str, u32)) {
+    for key in &w().seen {
+        one("the pairs found equal", key[0] as u32);
+        one("the pairs found equal", (key[0] >> 32) as u32)
     }
-    if a[2] >> 32 <= 4 {
-        return true;
+    for s in &w().subs {
+        one("the substitutions of constants", s[0])
     }
-    a[4..] == b[4..]
-}
-
-#[cfg(test)]
-mod key_tests {
-    use super::{alike, Key, HEAD, WORDS};
-
-    #[test]
-    fn exact_even_on_bucket_collision() {
-        for len in HEAD..=WORDS {
-            let mut a: Key = [0; WORDS];
-            a[2] = (len as u64) << 32;
-            assert!(alike(&a, &a));
-            for i in 0..len {
-                let mut b = a;
-                b[i] ^= 1;
-                assert!(!alike(&a, &b));
-            }
-            let mut b = a;
-            b[2] = (if len == HEAD { HEAD + 1 } else { len - 1 } as u64) << 32;
-            assert!(!alike(&a, &b));
-        }
+    let k = kept();
+    for &key in k.levels.keys().chain(&k.walked).chain(k.low.keys()) {
+        one("what a root keeps", key as u32)
+    }
+    if asked_in(now) {
+        limit("AUDIT: a question of an era that has only begun is remembered")
     }
 }

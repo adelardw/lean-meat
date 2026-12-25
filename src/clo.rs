@@ -11,7 +11,6 @@
 //! nothing is copied. The slot of a `let` variable is its value read in the context before it, so a lookup sees through
 //! it.
 use crate::heap::*;
-use crate::info::INFO_END;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cl {
@@ -28,7 +27,8 @@ pub struct Env {
     pub pad: u32,
 }
 /// A binder of the context, interned by (dom, val, next): the same id is the same variable in the same surroundings.
-/// Ids are never reused in a run (condition 11).
+/// Ids are never reused in a run (condition 11), and all three words are of the run as well: nodes of the file that are
+/// never dropped. `alike.rs` keeps ids from one declaration to the next and goes by this.
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
 pub struct Cell {
@@ -39,44 +39,66 @@ pub struct Cell {
     pub node: u32,
 }
 /// Deepest context; deeper is exit 2.
-pub const DEPTH: usize = 96 * 1024;
-pub const SLOTS: *mut [u32; 2] = INFO_END as *mut [u32; 2];
+pub const DEPTH: usize = 1 << 17;
+pub const SLOTS_AT: usize = behind(crate::engine::POOL_AT + crate::engine::POOL * 4, NEAR);
+pub const SLOTS: *mut [u32; 2] = SLOTS_AT as *mut [u32; 2];
 // `--cfg tiny`: just enough for the small tests (app-lam 4,000 environments, beta-ladder 2,001,002 slots); a file that
 // makes more in one declaration ends at the limit, exit 2
-const SLOTS_MAX: usize = if cfg!(tiny) { 2 * DEPTH + 2_001_100 } else { 1 << 26 };
-pub const ENVS: *mut Env = (INFO_END + SLOTS_MAX * 8) as *mut Env;
-const ENVS_MAX: usize = if cfg!(tiny) { DEPTH + 4_100 } else { 1 << 25 };
+pub const SLOTS_MAX: usize = if cfg!(tiny) { 2 * DEPTH + 2_001_100 } else { 1 << 26 };
+/// The same place as a number, for machine code.
+/// Between the tables here in the build `--cfg apart`: the machine code reaches them all from the first one.
+// The common memo also lies between slots and cells. In the full
+// apart build leave 32 MiB at each of these gaps to keep signed offsets.
+// The ordinary build always uses a page. Tiny keeps its old test gaps.
+const NEAR: usize = if cfg!(tiny) { 1 << 27 } else { 1 << 25 };
+pub const ENVS_AT: usize = behind(SLOTS_AT + SLOTS_MAX * 8, NEAR);
+pub const ENVS: *mut Env = ENVS_AT as *mut Env;
+pub const ENVS_MAX: usize = if cfg!(tiny) { DEPTH + 4_100 } else { 1 << 25 };
 /// The step from one environment's number to the next one's.
 pub const EU: u32 = 2;
 const _: () = assert!(ENVS_MAX * EU as usize <= 1 << 32 && 16 % EU == 0);
-const CHAIN_AT: usize = INFO_END + SLOTS_MAX * 8 + ENVS_MAX * 16 + 64;
+pub const CHAIN_AT: usize = behind(ENVS_AT + ENVS_MAX * 16, NEAR) + 64;
 /// The word in front of the chain. No cell has this number and no node this stamp: who looks for a variable of the
 /// empty context finds something new and never something seen (0 is the stamp of a node nobody has walked). The second
 /// wall behind `heap::RANGE_MAX`.
 const NO_CELL: u32 = u32::MAX - 1;
-const CELLS_AT: usize = CHAIN_AT + DEPTH * 4;
+/// The chain once more, the other way round, for the walk: the cell of variable i lies i words behind that of variable
+/// 0, so the place of the lowest variable in a mask is an index as it stands. Written with the chain, by `push`, by
+/// `Kernel::binders` and in walk_app.rs, and by nobody else. The word behind the first cell is `NO_CELL`, as it is in front of the chain.
+pub const DOWN_AT: usize = behind(CHAIN_AT + DEPTH * 4, NEAR);
+/// The types of the context's variables: beside each word of `DOWN_AT` the `dom` of its cell, written by `push`.
+pub const DOMS_AT: usize = behind(DOWN_AT + DEPTH * 4 + 64, NEAR);
+/// By place in the context: the cell whose node stands at this place of the engine's pool (`Eng::cid`). 64 bytes before
+/// it belong to the table, as before the chain: eight are read at a time.
+pub const CID_AT: usize = behind(DOMS_AT + DEPTH * 4, NEAR) + 64;
+/// The loop's tables. Its first table also holds the independent context memo.
+pub const LOOP_AT: usize = behind(CID_AT + (DEPTH + 1) * 4, NEAR);
+pub const CELLS_AT: usize = behind(crate::engine_loop::DISP + crate::engine_loop::DISP_BYTES, NEAR);
 /// Cells of one run; more is exit 2.
-pub const CELLS_MAX: usize = 1 << 27;
+pub const CELLS_MAX: usize = if cfg!(tiny) { 1 << 17 } else { 1 << 27 };
 /// By cell: the cell pushed over it last, 0: none. It only saves a look into the index.
-const KIDS: *mut u32 = (CELLS_AT + CELLS_MAX * 16) as *mut u32;
-pub const CLO_END: usize = CELLS_AT + CELLS_MAX * 20;
-/// `nd(i)` can be read for every u32 i: up to here all memory is mapped, and what no table uses reads as zero. New
-/// tables at fixed addresses begin here or later.
-pub const FREE: usize = BASE + (32 << 32);
-const _: () = assert!(CLO_END < FREE);
+pub const KIDS_AT: usize = behind(CELLS_AT + CELLS_MAX * 16, NEAR);
+const KIDS: *mut u32 = KIDS_AT as *mut u32;
+/// By cell: the cell pushed over it before the one `KIDS` names, 0: none. The second last child, so that children
+/// that take turns are found without the index. `KIDS` is read by machine code and stays as it is; this table is read
+/// and written here alone. Cell ids are never given out again, so it is never cleared, like `KIDS`.
+pub const TWINS_AT: usize = behind(KIDS_AT + CELLS_MAX * 4, NEAR);
+const TWINS: *mut u32 = TWINS_AT as *mut u32;
+// `Clos::index` holds a cell's place in bytes, in 32 bits
+const _: () = assert!(CELLS_MAX * 16 <= 1 << 32 && std::mem::size_of::<Cell>() == 16);
 
-pub fn map_clo() {
-    map_fixed(INFO_END, FREE - INFO_END);
+fn first_envs() {
     unsafe {
         for l in 0..=DEPTH {
             *env_at(ctx_env(l)) = Env { off: 0, len: l as u32, ls: 0, pad: 0 }
         }
         *(CHAIN_AT as *mut u32).sub(1) = NO_CELL;
+        *(DOWN_AT as *mut u32).add(DEPTH) = NO_CELL;
     }
 }
 /// The first `len` cells of the context as an environment.
 #[inline(always)]
-pub fn ctx_env(len: usize) -> u32 {
+pub const fn ctx_env(len: usize) -> u32 {
     EU + len as u32 * EU
 }
 #[inline(always)]
@@ -104,6 +126,28 @@ pub fn env(e: u32) -> &'static Env {
 pub fn slot(i: u32) -> &'static mut [u32; 2] {
     unsafe { &mut *SLOTS.add(i as usize) }
 }
+/// The `len` slots at `from` once more at `to`, the first slot of the environment made last (`new_env`): four at a time,
+/// so up to four behind them are written, too. They are the new one's own, which its caller fills afterwards, or nobody's:
+/// behind the last environment `new_env` leaves DEPTH slots of the table free. The test builds put there what is no slot.
+#[inline(always)]
+pub fn copy_slots(from: u32, to: u32, len: u32) {
+    use std::arch::x86_64::*;
+    #[cfg(any(audit, tiny))]
+    {
+        if from + len > to {
+            limit("AUDIT: slots are copied over themselves")
+        }
+        (to + len..to + len + 64).for_each(|i| *slot(i) = [u32::MAX - 3; 2])
+    }
+    let (from, to, mut i) = (SLOTS.wrapping_add(from as usize), SLOTS.wrapping_add(to as usize), 0);
+    loop {
+        unsafe { _mm256_storeu_si256(to.add(i) as *mut __m256i, _mm256_loadu_si256(from.add(i) as *const __m256i)) }
+        i += 4;
+        if i >= len as usize {
+            break;
+        }
+    }
+}
 /// Variable i of environment e.
 #[inline(always)]
 pub fn entry(e: u32, i: u32) -> [u32; 2] {
@@ -127,10 +171,15 @@ impl Chain {
         debug_assert!(len <= self.0);
         self.0 = len;
     }
-    /// The place of the last cell.
+    /// The length of the chain, written by `binders` once a binder, before the first call that reads it.
+    #[inline(always)]
+    pub fn set_len(&mut self, len: usize) {
+        self.0 = len;
+    }
+    /// The place of the last cell in `DOWN_AT`: the cell of variable i lies i words behind it.
     #[inline(always)]
     pub fn top(&self) -> *const u32 {
-        (CHAIN_AT as *const u32).wrapping_add(self.0).wrapping_sub(1)
+        (DOWN_AT as *const u32).wrapping_add(DEPTH).wrapping_sub(self.0)
     }
     /// The cell of variable i of the context.
     #[inline(always)]
@@ -139,6 +188,11 @@ impl Chain {
             limit("a variable outside the context")
         }
         unsafe { *(CHAIN_AT as *const u32).add(self.0 - 1 - i as usize) }
+    }
+    /// Its type, as it stands beside the chain.
+    #[cfg(audit)]
+    pub fn dom(&self, i: u32) -> u32 {
+        unsafe { *(DOMS_AT as *const u32).add(DEPTH - self.0 + i as usize) }
     }
 }
 /// The cells by id, as a slice; cell 0 is none.
@@ -157,6 +211,22 @@ impl std::ops::DerefMut for Cells {
     }
 }
 
+/// The hash of a cell's key: the 8 bytes (dom, val) and `next`, by two crc32 instructions.
+#[inline(always)]
+fn cell_hash(key: u64, next: u32) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+    unsafe { _mm_crc32_u32(_mm_crc32_u64(0, key) as u32, next) }
+}
+
+/// The limit of `CELLS_MAX` reached: a cold function of its own, so that `intern`'s usual way keeps only
+/// the frame that this one call needs.
+#[cold]
+#[inline(never)]
+fn too_many() -> ! {
+    limit("too many binders")
+}
+
+#[repr(C)]
 pub struct Clos {
     pub stop: u32, // next free slot
     pub etop: u32, // next free environment
@@ -168,7 +238,7 @@ pub struct Clos {
 }
 impl Clos {
     pub fn new() -> Clos {
-        map_clo();
+        first_envs();
         let bits = if cfg!(tiny) { 1 } else { 16 };
         Clos {
             stop: DEPTH as u32,
@@ -206,77 +276,215 @@ impl Clos {
     /// Open a binder with domain `dom` (a file node read in the present context), `val` its value or 0.
     #[inline]
     pub fn push(&mut self, dom: u32, val: u32) -> u32 {
+        // the audit build walks made-up terms, too, whose nodes are the engine's
+        #[cfg(all(any(tiny, narrow, alike_judge), not(audit)))]
+        if !is_file(dom) || !is_file(val) {
+            limit("AUDIT: a cell whose type or value is no node of the file")
+        }
         let d = self.chain.0;
         let chain = CHAIN_AT as *mut u32;
         let next = if d == 0 { 0 } else { unsafe { *chain.add(d - 1) } };
-        let mut id = unsafe { *KIDS.add(next as usize) };
-        let c = unsafe { &*(CELLS_AT as *const Cell).add(id as usize) };
-        if id == 0 || c.dom != dom || c.val != val {
-            id = self.intern(dom, val, next)
-        }
+        let id = self.cell(dom, val, next);
         if d + 1 >= DEPTH {
             limit("too many open binders")
         }
-        unsafe { *chain.add(d) = id }
+        unsafe {
+            *chain.add(d) = id;
+            *(DOWN_AT as *mut u32).add(DEPTH - 1 - d) = id;
+            *(DOMS_AT as *mut u32).add(DEPTH - 1 - d) = dom
+        }
         self.chain.0 = d + 1;
         *slot(d as u32) = if val != 0 { [val, ctx_env(d)] } else { [0, d as u32] };
         id
     }
-    /// The one cell with this content.
+    /// The cell (dom, 0, next): for machine code that has looked in `KIDS` and missed.
+    #[inline(always)]
+    pub(crate) fn intern_c(&mut self, dom: u32, next: u32) -> u32 {
+        self.cell(dom, 0, next)
+    }
+    /// The one cell with this content, made if there is none. The only way in: `new_kid` and `intern` rely on what was
+    /// asked here before them.
+    #[inline(always)]
+    fn cell(&mut self, dom: u32, val: u32, next: u32) -> u32 {
+        // (dom, val) as one word: a cell's first two fields, compared in one instruction. No test for 0: cell 0 is
+        // zero, and `dom` is a node id, a positive multiple of NU, so its first word is never 0.
+        let key = (dom as u64) | ((val as u64) << 32);
+        let word = |i: u32| unsafe { *(CELLS_AT as *const u64).add(i as usize * 2) };
+        let k = unsafe { *KIDS.add(next as usize) };
+        if word(k) == key {
+            return k;
+        }
+        if k == 0 {
+            return self.new_kid(dom, val, next);
+        }
+        let tw = unsafe { *TWINS.add(next as usize) };
+        if word(tw) == key {
+            // the second last child is the last one now, and the old last is second
+            unsafe {
+                *KIDS.add(next as usize) = tw;
+                *TWINS.add(next as usize) = k;
+            }
+            return tw;
+        }
+        self.intern(dom, val, next, k, tw)
+    }
+    /// A new cell whose parent `next` has no child yet: `KIDS[next] == 0` says no cell with this `next` exists, so
+    /// there is nothing to search and nothing to hash. The cell is not entered into `index`: it is `KIDS[next]` until
+    /// its parent gets a second, different child (`intern`), and `grow_cells` re-enters only what is in `index`.
+    #[inline(always)]
+    fn new_kid(&mut self, dom: u32, val: u32, next: u32) -> u32 {
+        let id = self.cells.0;
+        if id >= CELLS_MAX {
+            too_many()
+        }
+        self.cells.0 = id + 1;
+        let off = (id as u32) << 4;
+        unsafe {
+            let p = (CELLS_AT as *mut u8).add(off as usize);
+            (p as *mut u64).write_unaligned((dom as u64) | ((val as u64) << 32));
+            (p as *mut u32).add(2).write_unaligned(next);
+            (p as *mut u32).add(3).write_unaligned(0);
+            *KIDS.add(next as usize) = id as u32;
+        }
+        if id * 2 >= self.index.len() {
+            return self.grow_cells(next, id as u32);
+        }
+        id as u32
+    }
+    /// The one cell with this content, when `KIDS[next]` is `k` and `TWINS[next]` is `tw`, whose keys both differ from
+    /// this one. When `tw` is 0, `k` is the only child of `next` and is not in `index` yet: it is entered, and the new
+    /// cell added without a search (no other cell with this `next` exists). Otherwise both `k` and `tw` are in `index`
+    /// and the table is searched as before.
+    ///
+    /// The key is the 12 bytes (dom, val, next), compared as one u64 and one u32 and hashed by two crc32
+    /// instructions. The slices are read unchecked where the invariant gives the bound: `at` is masked by the
+    /// table's power-of-two length (at least 2: `new` makes it 1<<16 or 1<<1, `grow_cells` doubles it); every
+    /// entry in the table is a cell's byte offset, below `cells.0 * 16` (only cells 1..cells.0 are ever
+    /// entered, here and in `grow_cells`); a new cell's id is `cells.0` before the increment, below
+    /// `CELLS_MAX` by the limit test.
     #[inline(never)]
-    fn intern(&mut self, dom: u32, val: u32, next: u32) -> u32 {
-        let hash = |c: &Cell| {
-            let h = ((c.dom as u64) << 32 | c.next as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            (h ^ h >> 32 ^ c.val as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 20
-        };
-        let new = Cell { dom, val, next, node: 0 };
-        let mut at = hash(&new) as usize;
-        let id = loop {
-            at &= self.index.len() - 1;
-            let id = self.index[at];
-            if id == 0 {
-                break 0;
-            }
-            let c = &self.cells[id as usize];
-            if c.dom == dom && c.next == next && c.val == val {
-                break id;
-            }
-            at += 1;
-        };
-        let id = if id != 0 {
-            id
-        } else {
+    fn intern(&mut self, dom: u32, val: u32, next: u32, k: u32, tw: u32) -> u32 {
+        let key = (dom as u64) | ((val as u64) << 32);
+        let len = self.index.len();
+        let mask = len.wrapping_sub(1);
+        let index = self.index.as_mut_ptr();
+        let cells = CELLS_AT as *mut u8;
+        let mut at = cell_hash(key, next) as usize & mask;
+        if tw == 0 {
+            // `k` is the only child of `next` and is not in `index` yet: enter it, and add the new cell. No search:
+            // the only cell with this `next` is `k`, and its key differs.
             let id = self.cells.0;
             if id >= CELLS_MAX {
-                limit("too many binders")
+                too_many()
             }
-            self.cells.0 += 1;
-            self.cells[id] = new;
-            self.index[at] = id as u32;
-            if id * 2 >= self.index.len() {
-                // twice the size, everything entered again
-                let mut t = vec![0; self.index.len() * 2];
-                for i in 1..self.cells.0 {
-                    let mut at = hash(&self.cells[i]) as usize & (t.len() - 1);
-                    while t[at] != 0 {
-                        at = (at + 1) & (t.len() - 1)
-                    }
-                    t[at] = i as u32;
+            self.cells.0 = id + 1;
+            let off = (id as u32) << 4;
+            unsafe {
+                let p = cells.add(off as usize);
+                (p as *mut u64).write_unaligned(key);
+                (p as *mut u32).add(2).write_unaligned(next);
+                (p as *mut u32).add(3).write_unaligned(0);
+                while *index.add(at) != 0 {
+                    at = (at + 1) & mask;
                 }
-                self.index = t;
+                *index.add(at) = off;
+                let kp = cells.add((k as usize) << 4);
+                let kkey = (kp as *const u64).read_unaligned();
+                let mut kat = cell_hash(kkey, next) as usize & mask;
+                while *index.add(kat) != 0 {
+                    kat = (kat + 1) & mask;
+                }
+                *index.add(kat) = k << 4;
+                *TWINS.add(next as usize) = k;
+                *KIDS.add(next as usize) = id as u32;
             }
-            id as u32
-        };
+            if id * 2 >= len {
+                return self.grow_cells(next, id as u32);
+            }
+            return id as u32;
+        }
+        loop {
+            let off = unsafe { *index.add(at) };
+            if off == 0 {
+                break;
+            }
+            let p = unsafe { cells.add(off as usize) };
+            if unsafe {
+                (p as *const u64).read_unaligned() == key
+                    && (p as *const u32).add(2).read_unaligned() == next
+            } {
+                let id = off >> 4;
+                unsafe {
+                    *TWINS.add(next as usize) = k;
+                    *KIDS.add(next as usize) = id;
+                }
+                return id;
+            }
+            at = (at + 1) & mask;
+        }
+        let id = self.cells.0;
+        if id >= CELLS_MAX {
+            too_many()
+        }
+        self.cells.0 = id + 1;
+        let off = (id as u32) << 4;
+        unsafe {
+            let p = cells.add(off as usize);
+            (p as *mut u64).write_unaligned(key);
+            (p as *mut u32).add(2).write_unaligned(next);
+            (p as *mut u32).add(3).write_unaligned(0);
+            *index.add(at) = off;
+            *TWINS.add(next as usize) = k;
+            *KIDS.add(next as usize) = id as u32;
+        }
+        if id * 2 >= len {
+            return self.grow_cells(next, id as u32);
+        }
+        id as u32
+    }
+    /// Twice the size, every cell in `index` entered again: no comparison, since all cells differ. Cells that are not
+    /// in `index` (the only child of a parent) stay out. It ends the call of `intern` (it writes `KIDS` and gives the
+    /// id back), so that the usual way has no call to keep a frame for.
+    #[cold]
+    #[inline(never)]
+    fn grow_cells(&mut self, next: u32, id: u32) -> u32 {
+        let len = self.index.len();
+        let old = self.index.as_ptr();
+        let mut t: Vec<u32> = vec![];
+        crate::heap::longer(&mut t, len * 2);
+        let mask = len * 2 - 1;
+        let tp = t.as_mut_ptr();
+        let cells = CELLS_AT as *const u8;
+        for i in 0..len {
+            let off = unsafe { *old.add(i) };
+            if off != 0 {
+                let p = unsafe { cells.add(off as usize) };
+                let key = unsafe { (p as *const u64).read_unaligned() };
+                let nxt = unsafe { (p as *const u32).add(2).read_unaligned() };
+                let mut at = cell_hash(key, nxt) as usize & mask;
+                while unsafe { *tp.add(at) } != 0 {
+                    at = (at + 1) & mask;
+                }
+                unsafe { *tp.add(at) = off };
+            }
+        }
+        self.index = t;
         unsafe { *KIDS.add(next as usize) = id }
-        id
+        // Harmless: it changes nothing but the shape of the call (the compiler cannot see that the answer is
+        // `id`, so the call from `intern` stays a tail `jmp` instead of a call whose result is known).
+        std::hint::black_box(id)
     }
     #[inline(always)]
     pub fn pop(&mut self) {
         debug_assert!(self.chain.0 > 0);
         self.chain.0 -= 1;
     }
+    /// The engine's nodes are gone: a cell forgets which one stands for it. The destructuring has no `..`: a new field must
+    /// be listed here or the build fails.
     pub fn clear_engine(&mut self) {
-        for c in self.cells.iter_mut() {
+        // slots and environments above `stop` and `etop` are written before they are read; a context has no node of its own
+        let Clos { cells, stop: _, etop: _, full: _, chain: _, index: _ } = self;
+        for c in cells.iter_mut() {
             c.node = 0
         }
     }

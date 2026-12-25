@@ -1,3 +1,35 @@
+# lean-meat measurements
+
+## Development build jet65
+
+Local QEMU user-mode x86-64 runs on the same Mathlib export. Each row is a single run. Dividing the guest count by six billion yields a normalized time. Hardware counters, actual time and native peak memory may differ. These results have no official Arena status.
+
+| Build | Guest instructions | Normalized seconds | Peak RSS including QEMU (GiB) |
+| --- | ---: | ---: | ---: |
+| [bee-lean 1.1.1](https://github.com/ma4ypic4y/bee-lean/tree/f3e7ba68015e963e8763ff8588c1ba03f7034f42) | 73,975,152,034 | 12.329 | 11.29 |
+| Earlier local build Sprint | 69,404,448,299 | 11.567 | 14.06 |
+| jet65 | 66,636,261,955 | 11.106 | 13.69 |
+
+Relative to bee-lean 1.1.1, the instruction count fell 9.92% and peak RSS rose 21.18%. Relative to Sprint, Mathlib used 3.99% fewer instructions and the nine large inputs together used 1.74% fewer. Two inputs regressed relative to Sprint. The count rose 3.28% on con-leche and 0.78% on navier-stokes-euler. Sprint was also profiled by instruction address.
+
+The [input manifest](bench/inputs.csv) records the digests and sizes from [this Arena revision](https://github.com/leanprover/lean-kernel-arena/tree/069cdffb343260b5642aeb11044f19b2123a25b5). The [results](results/jet65.csv) include all 514 verdicts and the counts for nine large inputs. The checker accepted 268 required accepts and rejected 234 required rejects. The other 12 allow either verdict. No run declined. Separately, the repository test harness permits a decline on negative inputs. The malformed fast-bad-text-pi-ie.ndjson fixture returned 2.
+
+The release and a separate Lean 4.38.0-rc1 reference checker agreed with all 592 generated cases, split evenly between accepts and rejects. A diagnostic build repeated the entire conversion after the deferred checks succeeded, including 192,411 comparisons on Std. These checks do not prove soundness.
+
+### Reproduction
+
+Build with Rust 1.99.1 on Linux x86-64-v3 with ADX. The supplied profile matched 698 of 698 reported functions. To rebuild that profile in a new directory, place llvm-profdata on PATH and run `bash arena/train.sh /path/to/lake.ndjson target/lake-build` using the Lean 4.36.0 Lake export. The training script checks its digest and excludes every evaluation input.
+
+Use Python 3.11 or newer. The first command below uses native perf and GNU time. The runner also supports --functional or QEMU with --qemu, --sysroot and --plugin using [the block counter](arena/counter.c). The runner verifies digests before each measurement series and invokes a fresh checker for each file.
+
+```sh
+python3 bench/run.py /path/to/exports --test mathlib --output measured.csv
+python3 tests/congruence/frontier.py
+python3 tests/congruence/check-cases.py comparisons.csv ./run
+```
+
+Omit --test mathlib to run the entire manifest. Choose a new output file for each run.
+
 # lean-meat 0.1.4 candidate
 
 The build at 0f198cb uses Rust 1.99.1 and the same profile and flags as 0.1.3 (afe884d). The profile matched 479 of 534 functions with 34 mismatches. Measurements used the QEMU guest counter described below.

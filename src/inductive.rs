@@ -61,8 +61,8 @@ struct RecField {
 #[derive(Clone)]
 struct FieldDesc {
     var: ExprId,
-    /// the domain as it is written, parameters and earlier fields put in. Nested types are looked for in this one: `K
-    /// Nat (List S)` with `K a b := a` makes an auxiliary type, although the field is a Nat
+    /// the domain as it is written, parameters and earlier fields put in, with a copy's constant for each nested
+    /// occurrence. `K Nat (List S)` with `K a b := a` makes a copy, although the field is a Nat
     raw: ExprId,
     /// the same as the kernel spells it in a recursor's type (`reduce_domain`)
     ty: ExprId,
@@ -90,6 +90,8 @@ struct TypeDesc {
     head: ExprId,
     /// pvars for a main type, empty for an auxiliary one
     app_prefix: Vec<ExprId>,
+    /// the constant that stands for the type while the block is checked: its own, or the copy's (copies.rs)
+    stands: ExprId,
     num_indices: u32,
     level: LevelId,
     /// the type's type after its parameters are put in: over pvars, `forall indices, Sort level`
@@ -101,6 +103,15 @@ struct TypeDesc {
     type_ty: ExprId,
 }
 
+/// What a type of the block claims while the block is checked: recursive, and nothing that a rule would lean on.
+const BARE: Flags = Flags {
+    is_rec: true,
+    is_impredicative: false,
+    is_k: false,
+    has_projections: false,
+    has_eta: false,
+    has_large_elim: false,
+};
 struct IndCtx {
     uparams: Vec<NameId>,
     num_params: u32,
@@ -110,13 +121,21 @@ struct IndCtx {
     block_set: IdSet<NameId>,
     block_levels: LevelsId,
     types: Vec<TypeDesc>,
-    aux_keys: IdMap<ExprId, Vec<usize>>,
+    aux_keys: IdMap<ExprId, usize>,
     /// breadth-first worklist for nested occurrences: (aux type index, container type, num params,
     /// parameter arguments, levels)
     aux_queue: Vec<(usize, NameId, usize, Vec<ExprId>, LevelsId)>,
-    /// what `scan_nested_expr` has been through: the scan of a node depends on the node, the block and its parameters
+    /// what `with_copies` has been through, and what it became: that depends on the node, the block and its parameters
     /// alone
-    scanned: IdSet<ExprId>,
+    replaced: IdMap<ExprId, ExprId>,
+    /// the binders in the parameters of nested occurrences: the lines of the file each comes from
+    lines: IdMap<ExprId, Vec<ExprId>>,
+    /// the parameters of each copy, and of an occurrence that got it
+    alike: Vec<(ExprId, ExprId)>,
+    /// the names of binders are in the terms from which the copies are made
+    marks: Option<crate::copies::Marks>,
+    /// for each copy, without these names: does it hold a binder that the file writes in two ways?
+    unsure: IdMap<ExprId, bool>,
     has_flags: bool,
     main_ctors_in: Vec<CtorIn>,
 }
@@ -125,6 +144,8 @@ struct IndCtx {
 fn sort_of(f: &FieldDesc) -> LevelId {
     f.sort.unwrap_or_else(|| crate::heap::limit("a field of a constructor without a sort"))
 }
+
+const TWO_NAMES: &str = "two occurrences of a nested type, and the file has two names for one binder in them";
 
 impl Kernel {
     fn dump_expr(&self, e: ExprId, d: usize) -> String {
@@ -161,15 +182,20 @@ impl Kernel {
 
     /// Syntactic occurrence of a constant of the block in `e` (free variables' types do not count).
     fn mentions_block(&self, e: ExprId, block: &IdSet<NameId>) -> bool {
+        self.mentions(e, |n| block.contains(&n))
+    }
+
+    /// The same for any constants.
+    pub fn mentions(&self, e: ExprId, which: impl Fn(NameId) -> bool) -> bool {
         let mut stack = vec![e];
-        let mut seen: IdSet<ExprId> = IdSet::default();
+        let seen = self.ex.search();
         while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
+            if !seen.first(x) {
                 continue;
             }
             match self.node(x) {
                 Node::Const(n, _) => {
-                    if block.contains(&n) {
+                    if which(n) {
                         return true;
                     }
                 }
@@ -182,6 +208,7 @@ impl Kernel {
                     stack.push(b);
                 }
                 Node::Let(a, v, b) => {
+                    self.text.let_seen.set(true);
                     stack.push(a);
                     stack.push(v);
                     stack.push(b);
@@ -196,9 +223,9 @@ impl Kernel {
     /// A free variable that is no parameter of the block occurs in e.
     fn other_variable(&self, e: ExprId, params: &[ExprId]) -> bool {
         let mut stack = vec![e];
-        let mut seen: IdSet<ExprId> = IdSet::default();
+        let seen = self.ex.search();
         while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
+            if !seen.first(x) {
                 continue;
             }
             match self.node(x) {
@@ -245,6 +272,9 @@ impl Kernel {
             return Ok((a, b));
         }
         let w = self.whnf(ty)?;
+        if self.holds_let(w) {
+            self.text.let_unfolded.set(true)
+        }
         match self.node(w) {
             Node::Pi(a, b) => Ok((a, b)),
             _ => reject("expected a function type"),
@@ -302,11 +332,13 @@ impl Kernel {
         self.mk_apps(td.head, &args)
     }
 
-    /// Peel the parameters and fields of a constructor type (manifest Pis only) and check its result.
+    /// Peel the parameters and fields of a constructor type (manifest Pis only) and check its result. `line`: the type in
+    /// the file that it was made from.
     fn parse_ctor(
         &mut self,
         ctx: &mut IndCtx,
         closed_ty: ExprId,
+        line: ExprId,
         ctor_name: NameId,
         ctor_levels: LevelsId,
         prefix_args: &[ExprId],
@@ -314,23 +346,44 @@ impl Kernel {
         num_indices: u32,
         num_fields: u32,
     ) -> R<CtorDesc> {
+        // `cur` keeps its loose variables, `vars` holds what they stand for. The variables put in are free ones, never
+        // a Pi, so what is a Pi after putting them in is one before; each domain is instantiated once and not the whole
+        // rest of the type at every binder.
         let mut cur = closed_ty;
+        let mut vars: Vec<ExprId> = Vec::with_capacity(ctx.pvars.len() + (num_fields as usize).min(1 << 16));
         for i in 0..ctx.num_params as usize {
             let (dom, body) = self.peel_pi_manifest(cur)?;
-            if !self.def_eq(dom, ctx.ptypes[i])? {
+            let dom = self.instantiate_rev(dom, &vars);
+            if !self.def_eq_looked(dom, ctx.ptypes[i])? {
                 return reject("constructor parameter type does not match the block's parameter");
             }
-            cur = self.instantiate(body, ctx.pvars[i]);
+            vars.push(ctx.pvars[i]);
+            cur = body;
         }
-        let mut fields = Vec::with_capacity(num_fields as usize);
+        let mut line = line;
+        for _ in 0..prefix_args.len() {
+            line = self.peel_pi_manifest(line)?.1
+        }
+        let mut fields = Vec::new();
         for _ in 0..num_fields {
             let (dom, body) = self.peel_pi_manifest(cur)?;
-            let raw = dom;
-            let dom = self.reduce_domain(dom, true)?;
+            let (from, rest) = self.peel_pi_manifest(line)?;
+            line = rest;
+            let written = self.instantiate_rev(dom, &vars);
+            let raw = self.field_with_copies(ctx, written)?;
+            if raw != written && ctx.marks.is_none() {
+                self.note_lines(ctx, from, written)
+            }
+            let raw = self.plain(ctx, raw)?;
+            let dom = self.reduce_domain(raw, true)?;
             let fv = self.open(dom);
-            cur = self.instantiate(body, fv);
+            vars.push(fv);
+            cur = body;
             fields.push(FieldDesc { var: fv, raw, ty: dom, sort: None, rec: None });
         }
+        let cur = self.instantiate_rev(cur, &vars);
+        let cur = self.plain(ctx, cur)?;
+        let closed_ty = self.plain(ctx, closed_ty)?;
         let (h, args) = self.spine(cur);
         let (eh, eargs) = self.spine(expected_head);
         if !self.same_term(h, eh) || args.len() != eargs.len() + num_indices as usize {
@@ -356,8 +409,9 @@ impl Kernel {
         })
     }
 
-    /// Create the auxiliary types for one nested occurrence `C args` (one per type of C's mutual block).
-    fn ensure_aux(&mut self, ctx: &mut IndCtx, occ_head: ExprId, occ_levels: LevelsId, args: &[ExprId]) -> R<()> {
+    /// The auxiliary type of one nested occurrence `C args`, by its place in `ctx.types`. A new one brings one for each
+    /// type of C's mutual block.
+    fn ensure_aux(&mut self, ctx: &mut IndCtx, occ_head: ExprId, occ_levels: LevelsId, args: &[ExprId]) -> R<usize> {
         let Node::Const(cn, _) = self.node(occ_head) else {
             return reject("nested occurrence head is not a constant");
         };
@@ -368,13 +422,23 @@ impl Kernel {
         if args.len() < c_num_params {
             return reject("nested occurrence without all its parameters");
         }
-        let param_args: Vec<ExprId> = args[..c_num_params].to_vec();
+        // as they are compared: with the names of their binders, if these are asked for
+        let as_written: Vec<ExprId> = args[..c_num_params].to_vec();
         let cst = self.mk_const(cn, occ_levels);
-        let head_expr = self.mk_apps(cst, &param_args);
+        let head_expr = self.mk_apps(cst, &as_written);
         let key = self.abstract_fvars(head_expr, &ctx.pvars);
+        let key = self.levels_as_written(key, &mut IdMap::default())?;
         let key = self.canon(key, &mut IdMap::default());
-        if ctx.aux_keys.contains_key(&key) {
-            return Ok(());
+        self.alike_but_for_names(ctx, key, false)?;
+        if let Some(&idx) = ctx.aux_keys.get(&key) {
+            let (_, first) = self.spine(ctx.types[idx].head);
+            ctx.alike.extend(first.into_iter().zip(as_written));
+            return Ok(idx);
+        }
+        ctx.alike.extend(as_written.iter().map(|&a| (a, a)));
+        let mut param_args = Vec::new();
+        for &a in &as_written {
+            param_args.push(self.plain(ctx, a)?)
         }
         // phase 1: create the auxiliary types for every type of C's mutual block
         let mut new_indices: Vec<usize> = Vec::new();
@@ -440,14 +504,18 @@ impl Kernel {
             }
             let cst = self.mk_const(cprime, occ_levels);
             let head = self.mk_apps(cst, &param_args);
-            let hkey = self.abstract_fvars(head, &ctx.pvars);
+            let hkey = self.mk_apps(cst, &as_written);
+            let hkey = self.abstract_fvars(hkey, &ctx.pvars);
+            let hkey = self.levels_as_written(hkey, &mut IdMap::default())?;
             let hkey = self.canon(hkey, &mut IdMap::default());
+            let stands = self.declare_copy(ctx, aux_ty, cprime_num_indices, l)?;
             let idx = ctx.types.len();
             ctx.types.push(TypeDesc {
                 name: cprime,
                 is_aux: true,
                 head,
                 app_prefix: Vec::new(),
+                stands,
                 num_indices: cprime_num_indices,
                 level: l,
                 body_after_params: body,
@@ -458,20 +526,47 @@ impl Kernel {
                 type_ty: 0,
             });
             new_indices.push(idx);
-            ctx.aux_keys.insert(hkey, vec![idx]);
+            self.alike_but_for_names(ctx, hkey, true)?;
+            ctx.aux_keys.insert(hkey, idx);
         }
-        ctx.aux_keys.insert(key, new_indices.clone());
         for (pos, &idx) in new_indices.iter().enumerate() {
-            ctx.aux_queue.push((idx, c_all[pos], c_num_params, param_args.clone(), occ_levels));
+            ctx.aux_queue.push((idx, c_all[pos], c_num_params, as_written.clone(), occ_levels));
+        }
+        match ctx.aux_keys.get(&key) {
+            Some(&idx) => Ok(idx),
+            None => reject("a type is not in its own mutual block"),
+        }
+    }
+
+    /// Two occurrences that are the same but for the names of binders: are they for Lean? Not to be told when the file
+    /// writes one of these binders in two ways. `new`: a copy is made for `key`.
+    fn alike_but_for_names(&mut self, ctx: &mut IndCtx, key: ExprId, new: bool) -> R<()> {
+        let Some(m) = &mut ctx.marks else { return Ok(()) };
+        let unsure = self.unsure(m, key);
+        let plain = self.without_marks(m, key)?;
+        match ctx.unsure.get(&plain) {
+            Some(&before) if !new && (before || unsure) => {
+                return decline(TWO_NAMES)
+            }
+            before => {
+                let any = unsure || before == Some(&true);
+                if new {
+                    ctx.unsure.insert(plain, any);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Breadth-first: parse the constructors of the queued auxiliary types and scan their fields.
+    /// Breadth-first: parse the constructors of the queued auxiliary types, which finds the occurrences in their fields.
     fn process_aux_queue(&mut self, ctx: &mut IndCtx) -> R<()> {
         let mut qi = 0usize;
         while qi < ctx.aux_queue.len() {
-            let (idx, cprime, c_num_params, param_args, occ_levels) = ctx.aux_queue[qi].clone();
+            let (idx, cprime, c_num_params, as_written, occ_levels) = ctx.aux_queue[qi].clone();
+            let mut param_args = Vec::new();
+            for &a in &as_written {
+                param_args.push(self.plain(ctx, a)?)
+            }
             qi += 1;
             let cprime_ctors = match self.env.induct(cprime) {
                 Some(ind) => ind.ctors.clone(),
@@ -491,16 +586,18 @@ impl Kernel {
                     };
                     (d.ty, d.uparams.clone(), ct.num_fields)
                 };
-                let mut ty1 = self.inst_levels(ctor_ty, &ctor_uparams, occ_levels);
+                let marked = self.marked(ctx, ctor_ty, c_num_params)?;
+                let mut ty1 = self.copied_levels(marked, &ctor_uparams, occ_levels)?;
                 for _ in 0..c_num_params {
                     let (_, b) = self.peel_pi_manifest(ty1)?;
                     ty1 = b;
                 }
-                ty1 = self.instantiate_rev(ty1, &param_args);
+                ty1 = self.instantiate_rev(ty1, &as_written);
                 let closed = self.bind(&ctx.pvars, ty1, true);
                 let cd = self.parse_ctor(
                     ctx,
                     closed,
+                    ctor_ty,
                     ctor_name,
                     occ_levels,
                     &param_args,
@@ -508,98 +605,345 @@ impl Kernel {
                     cprime_num_indices,
                     ctor_num_fields,
                 )?;
-                for f in &cd.fields {
-                    self.scan_nested_expr(ctx, f.raw)?;
-                }
                 ctx.types[idx].ctors.push(cd);
             }
         }
         Ok(())
     }
 
-    fn scan_nested_expr(&mut self, ctx: &mut IndCtx, e: ExprId) -> R<()> {
-        self.guard()?;
-        // once: a field whose parts are shared is small as a graph and may be 2^k as a tree
-        if !ctx.scanned.insert(e) {
-            return Ok(());
-        }
-        match self.node(e) {
-            Node::App(..) => {
-                let (head, args) = self.spine(e);
-                let mut nested = false;
-                if let Node::Const(cn, ls) = self.node(head) {
-                    if !ctx.block_set.contains(&cn) {
-                        if let Some(ind) = self.env.induct(cn) {
-                            let np = ind.num_params as usize;
-                            // the parameters are enough: `Vector S` without its length is an occurrence too
-                            if args.len() >= np {
-                                let mut mentions = false;
-                                for a in &args[..np] {
-                                    if self.mentions_block(*a, &ctx.block_set) {
-                                        mentions = true;
-                                        break;
-                                    }
-                                }
-                                if mentions {
-                                    for a in &args[..np] {
-                                        if self.ex.loose(*a) != 0 {
-                                            return reject(
-                                                "a variable bound inside the field occurs in the parameters of a nested occurrence",
-                                            );
-                                        }
-                                        if self.other_variable(*a, &ctx.pvars) {
-                                            return reject(
-                                                "an earlier field occurs in the parameters of a nested occurrence",
-                                            );
-                                        }
-                                    }
-                                    // A container can be phantom, in which case scanning its constructors
-                                    // will never revisit a direct recursive argument. Check its parameter
-                                    // prefix here with the same relation as a direct recursive field.
-                                    let n = ctx.pvars.len();
-                                    if n != 0 {
-                                        for &arg in &args[..np] {
-                                            let (h, xs) = self.spine(arg);
-                                            if let Node::Const(name, _) = self.node(h) {
-                                                if ctx.block_set.contains(&name)
-                                                    && (xs.len() < n || !self.same_terms(&xs[..n], &ctx.pvars))
-                                                {
-                                                    return reject("nonuniform parameter in nested recursive argument");
-                                                }
-                                            }
-                                        }
-                                    }
-                                    self.ensure_aux(ctx, head, ls, &args)?;
-                                    nested = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !matches!(self.node(head), Node::Const(..)) {
-                    self.scan_nested_expr(ctx, head)?;
-                }
-                // The arguments of a nested occurrence are scanned when its auxiliary type's
-                // constructors are processed (breadth-first), not here.
-                if !nested {
-                    for a in args {
-                        self.scan_nested_expr(ctx, a)?;
-                    }
-                }
+    /// A type of the block stands in the constructors' types only as it is: at the block's own universe levels, applied to
+    /// the block's parameters, in order. That holds for each mention as it is written, at any depth, also where reduction
+    /// would forget it or would make the parameters the block's own.
+    fn own_parameters(&self, ctx: &IndCtx, head: ExprId, args: &[ExprId]) -> R<()> {
+        let Node::Const(n, ls) = self.node(head) else { return Ok(()) };
+        if ctx.block_names.contains(&n) {
+            // a variable of the context is one node
+            if ls != ctx.block_levels || args.len() < ctx.pvars.len() || args[..ctx.pvars.len()] != ctx.pvars[..] {
+                return reject("a type of the block stands at other parameters or levels in a constructor's type");
             }
-            Node::Lam(a, b) | Node::Pi(a, b) => {
-                self.scan_nested_expr(ctx, a)?;
-                self.scan_nested_expr(ctx, b)?;
-            }
-            Node::Let(a, v, b) => {
-                self.scan_nested_expr(ctx, a)?;
-                self.scan_nested_expr(ctx, v)?;
-                self.scan_nested_expr(ctx, b)?;
-            }
-            Node::Proj(_, _, x) => self.scan_nested_expr(ctx, x)?,
-            _ => {}
         }
         Ok(())
+    }
+    /// The same for all that is written in these terms, the parameters of a nested occurrence.
+    fn own_parameters_within(&self, ctx: &IndCtx, args: &[ExprId]) -> R<()> {
+        let mut stack = args.to_vec();
+        let seen = self.ex.search();
+        while let Some(e) = stack.pop() {
+            if !seen.first(e) {
+                continue;
+            }
+            match self.node(e) {
+                Node::App(..) | Node::Const(..) => {
+                    let (head, args) = self.spine(e);
+                    self.own_parameters(ctx, head, &args)?;
+                    if !matches!(self.node(head), Node::Const(..)) {
+                        stack.push(head)
+                    }
+                    stack.extend(args)
+                }
+                Node::Lam(a, b) | Node::Pi(a, b) => stack.extend([a, b]),
+                Node::Let(a, v, b) => {
+                    self.text.let_seen.set(true);
+                    stack.extend([a, v, b])
+                }
+                Node::Proj(_, _, x) => stack.push(x),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A field's type with the copy's constant, applied to the block's parameters, in the place of each nested
+    /// occurrence, as it is written: nothing is reduced to find one. What only steps bring to light is none, and
+    /// `analyze_field` refuses it. Each occurrence names the block, and most fields do not.
+    fn field_with_copies(&mut self, ctx: &mut IndCtx, ty: ExprId) -> R<ExprId> {
+        if self.mentions_block(ty, &ctx.block_set) {
+            self.with_copies(ctx, ty)
+        } else {
+            Ok(ty)
+        }
+    }
+    fn with_copies(&mut self, ctx: &mut IndCtx, e: ExprId) -> R<ExprId> {
+        self.guard()?;
+        // once: a field whose parts are shared is small as a graph and may be 2^k as a tree
+        if let Some(&r) = ctx.replaced.get(&e) {
+            if r != e && ctx.marks.as_ref().is_some_and(|m| self.unsure(m, e)) {
+                return decline(TWO_NAMES);
+            }
+            return Ok(r);
+        }
+        let r = match self.node(e) {
+            Node::App(..) | Node::Const(..) => {
+                let (head, args) = self.spine(e);
+                self.own_parameters(ctx, head, &args)?;
+                if let Some((idx, params)) = self.occurrence(ctx, head, &args)? {
+                    // neither the parameters are searched, that is done when the copy's constructors come, nor the indices
+                    self.note_lets(&args[params..]);
+                    let copy = self.mk_apps(ctx.types[idx].stands, &ctx.pvars);
+                    self.mk_apps(copy, &args[params..])
+                } else {
+                    let h = if matches!(self.node(head), Node::Const(..)) { head } else { self.with_copies(ctx, head)? };
+                    let new = args.iter().map(|&a| self.with_copies(ctx, a)).collect::<R<Vec<_>>>()?;
+                    if h == head && new == args { e } else { self.mk_apps(h, &new) }
+                }
+            }
+            n => {
+                if matches!(n, Node::Let(..)) {
+                    self.text.let_seen.set(true)
+                }
+                self.rebuilt(e, |k, c| k.with_copies(ctx, c))?
+            }
+        };
+        ctx.replaced.insert(e, r);
+        Ok(r)
+    }
+    /// `to`, a field's type that `with_copies` has been through, was made from the lines at `from` by putting something in
+    /// for its loose variables and level parameters: note where the binders in the parameters of its occurrences come from.
+    fn note_lines(&mut self, ctx: &mut IndCtx, from: ExprId, to: ExprId) {
+        let (mut todo, mut seen) = (vec![(from, to, false)], std::collections::HashSet::new());
+        while let Some((f, e, inside)) = todo.pop() {
+            // nothing put in: the lines themselves
+            if f == e || !seen.insert((f, e, inside)) {
+                continue;
+            }
+            // (not a term that came for a loose variable: its lines are noted where it was written)
+            if inside && matches!(self.node(f), Node::Lam(..) | Node::Pi(..) | Node::Let(..)) {
+                let lines = ctx.lines.entry(e).or_default();
+                if !lines.contains(&f) {
+                    lines.push(f)
+                }
+            }
+            match (self.node(f), self.node(e)) {
+                (Node::App(..), Node::App(..)) => {
+                    let ((g, xs), (h, ys)) = (self.spine(f), self.spine(e));
+                    // what stood for a loose variable in front has brought arguments of its own
+                    let own = ys.len() - xs.len();
+                    let params = match ctx.replaced.get(&e).map(|&r| self.head(r)) {
+                        Some(copy) if copy != h && ctx.types.iter().any(|t| t.is_aux && t.stands == copy) => {
+                            ys.len() - (self.spine(ctx.replaced[&e]).1.len() - ctx.pvars.len())
+                        }
+                        _ => 0,
+                    };
+                    for (i, (&x, &y)) in xs.iter().zip(&ys[own..]).enumerate() {
+                        todo.push((x, y, inside || own + i < params))
+                    }
+                    if own == 0 {
+                        todo.push((g, h, inside))
+                    }
+                }
+                (Node::Lam(a, b), Node::Lam(x, y)) | (Node::Pi(a, b), Node::Pi(x, y)) => {
+                    todo.extend([(a, x, inside), (b, y, inside)])
+                }
+                (Node::Let(a, v, b), Node::Let(x, w, y)) => {
+                    todo.extend([(a, x, inside), (v, w, inside), (b, y, inside)])
+                }
+                (Node::Proj(_, _, a), Node::Proj(_, _, x)) => todo.push((a, x, inside)),
+                _ => {}
+            }
+        }
+    }
+    /// Two occurrences are one copy for Lean when their parameters are the same with the names and brackets of the binders
+    /// in them (since format 3.2.0). No node keeps these. Binders that come from one line have one name; are there alike
+    /// occurrences with binders from different lines? Then the names have to be read and the copies made once more.
+    fn names_matter(&mut self, ctx: &IndCtx) -> R<bool> {
+        let (mut todo, mut seen) = (ctx.alike.clone(), std::collections::HashSet::new());
+        while let Some((a, b)) = todo.pop() {
+            self.guard()?;
+            if !seen.insert((a, b)) {
+                continue;
+            }
+            // a node of the file is its own line, and it may have come from others as well
+            let lines = |e: ExprId| {
+                let noted = ctx.lines.get(&e).map_or(&[][..], |l| l);
+                noted.iter().copied().chain(crate::heap::is_file(e).then_some(e))
+            };
+            let mut from = lines(a).chain(lines(b));
+            let first = from.next();
+            let one = first.is_some_and(|f| from.all(|l| l == f)) && !self.ex.merged;
+            match (self.node(a), self.node(b)) {
+                (Node::App(a, b), Node::App(x, y)) => todo.extend([(a, x), (b, y)]),
+                (Node::Lam(..) | Node::Pi(..) | Node::Let(..), _) if !one => return Ok(true),
+                (Node::Lam(a, b), Node::Lam(x, y)) | (Node::Pi(a, b), Node::Pi(x, y)) => todo.extend([(a, x), (b, y)]),
+                (Node::Let(a, v, b), Node::Let(x, w, y)) => todo.extend([(a, x), (v, w), (b, y)]),
+                (Node::Proj(_, _, a), Node::Proj(_, _, x)) => todo.push((a, x)),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+    /// The block as it was before its constructors were looked at, with the names of all binders in them and in those of
+    /// the containers.
+    fn begin_with_names(&mut self, ctx: &mut IndCtx, open: u32) -> R<()> {
+        let num_main = ctx.block_names.len();
+        let mut types: Vec<ExprId> = ctx.main_ctors_in.iter().map(|c| c.ty).collect();
+        for td in ctx.types.drain(num_main..) {
+            for c in self.env.induct(td.name).map_or(vec![], |i| i.ctors.clone()) {
+                types.extend(self.env.get(c).map(|d| d.ty))
+            }
+            if let Node::Const(copy, _) = self.node(td.stands) {
+                self.env.remove(copy);
+                ctx.block_set.remove(&copy);
+            }
+        }
+        for td in &mut ctx.types {
+            td.ctors.clear()
+        }
+        ctx.aux_keys.clear();
+        ctx.aux_queue.clear();
+        ctx.replaced.clear();
+        ctx.marks = Some(self.marks(types)?);
+        self.depth = open;
+        Ok(())
+    }
+    /// A constructor's type, with the names of its binders if they matter.
+    fn marked(&mut self, ctx: &mut IndCtx, ty: ExprId, num_params: usize) -> R<ExprId> {
+        match &mut ctx.marks {
+            Some(m) => self.with_marks(m, ty, num_params),
+            None => Ok(ty),
+        }
+    }
+    /// The term without these names.
+    fn plain(&mut self, ctx: &mut IndCtx, e: ExprId) -> R<ExprId> {
+        match &mut ctx.marks {
+            Some(m) => self.without_marks(m, e),
+            None => Ok(e),
+        }
+    }
+    /// Is `head args` a nested occurrence? Then its copy, by its place in `ctx.types`, and the number of parameters.
+    fn occurrence(&mut self, ctx: &mut IndCtx, head: ExprId, args: &[ExprId]) -> R<Option<(usize, usize)>> {
+        let Node::Const(cn, ls) = self.node(head) else { return Ok(None) };
+        if ctx.block_set.contains(&cn) {
+            return Ok(None);
+        }
+        let Some(np) = self.env.induct(cn).map(|i| i.num_params as usize) else { return Ok(None) };
+        // the parameters are enough: `Vector S` without its length is an occurrence too
+        if args.len() < np || !args[..np].iter().any(|&a| self.mentions_block(a, &ctx.block_set)) {
+            return Ok(None);
+        }
+        for &a in &args[..np] {
+            if self.ex.loose(a) != 0 {
+                return reject("a variable bound inside the field occurs in the parameters of a nested occurrence");
+            }
+            if self.other_variable(a, &ctx.pvars) {
+                return reject("an earlier field occurs in the parameters of a nested occurrence");
+            }
+        }
+        self.own_parameters_within(ctx, &args[..np])?;
+        Ok(Some((self.ensure_aux(ctx, head, ls, args)?, np)))
+    }
+
+    /// Declare a copy: an inductive type without constructors and without any flag that allows a step, with a name that
+    /// no file can write. It is there while the block's text is judged; `copies_back` takes it away.
+    fn declare_copy(&mut self, ctx: &mut IndCtx, ty: ExprId, num_indices: u32, level: LevelId) -> R<ExprId> {
+        let name = self.nm.unwritten();
+        ctx.block_set.insert(name);
+        let ind = Induct {
+            flags: BARE,
+            num_params: ctx.num_params,
+            num_indices,
+            ctors: vec![],
+            all: vec![name],
+            num_nested: 0,
+            level,
+        };
+        self.add_decl(Decl { name, uparams: ctx.uparams.clone(), ty, kind: Kind::Induct(Box::new(ind)) })?;
+        #[cfg(any(audit, tiny, narrow, alike_judge))]
+        crate::alike::copy(name);
+        Ok(self.mk_const(name, ctx.block_levels))
+    }
+
+    /// The text with the copies in it is a text: each field's type, as it is written, and the result are types where the
+    /// block's types and the copies are all that is declared of the block. A copy has no rule by which it becomes the
+    /// container again.
+    fn text_with_copies(&mut self, ctx: &IndCtx) -> R<()> {
+        for td in &ctx.types {
+            for cd in &td.ctors {
+                for f in &cd.fields {
+                    let tt = self.infer(f.raw, true)?;
+                    self.ensure_sort(tt)?;
+                }
+                let own = self.mk_apps(td.stands, &ctx.pvars);
+                let result = self.mk_apps(own, &cd.result_indices);
+                let tt = self.infer(result, true)?;
+                self.ensure_sort(tt)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The containers in the place of their copies again, in all that the recursors are made of, and the copies taken out
+    /// of the environment.
+    fn copies_back(&mut self, ctx: &mut IndCtx) -> R<()> {
+        let mut copies: IdMap<NameId, ExprId> = IdMap::default();
+        for td in ctx.types.iter().filter(|t| t.is_aux) {
+            let Node::Const(name, _) = self.node(td.stands) else { return decline("internal: a copy without a name") };
+            copies.insert(name, td.head);
+            self.env.remove(name);
+        }
+        let mut types = std::mem::take(&mut ctx.types);
+        let mut done = IdMap::default();
+        for cd in types.iter_mut().flat_map(|t| &mut t.ctors) {
+            for f in &mut cd.fields {
+                for e in [&mut f.var, &mut f.raw, &mut f.ty] {
+                    *e = self.without_copies(ctx, &copies, *e, &mut done)?
+                }
+                if let Some(r) = &mut f.rec {
+                    for e in r.arg_vars.iter_mut().chain(&mut r.indices) {
+                        *e = self.without_copies(ctx, &copies, *e, &mut done)?
+                    }
+                }
+            }
+            for e in &mut cd.result_indices {
+                *e = self.without_copies(ctx, &copies, *e, &mut done)?
+            }
+        }
+        ctx.types = types;
+        Ok(())
+    }
+    /// One term, the types of its variables with it.
+    fn without_copies(
+        &mut self,
+        ctx: &IndCtx,
+        copies: &IdMap<NameId, ExprId>,
+        e: ExprId,
+        done: &mut IdMap<ExprId, ExprId>,
+    ) -> R<ExprId> {
+        self.guard()?;
+        if let Some(&r) = done.get(&e) {
+            return Ok(r);
+        }
+        let mut go = |k: &mut Kernel, x: ExprId| k.without_copies(ctx, copies, x, done);
+        let r = match self.node(e) {
+            Node::App(..) | Node::Const(..) => {
+                let (head, args) = self.spine(e);
+                let mut new = args.iter().map(|&a| go(self, a)).collect::<R<Vec<_>>>()?;
+                let h = match self.node(head) {
+                    Node::Const(n, _) => match copies.get(&n) {
+                        Some(&container) => {
+                            let np = ctx.pvars.len();
+                            if new.len() < np || !self.same_terms(&new[..np], &ctx.pvars) {
+                                return decline("internal: a copy without the block's parameters");
+                            }
+                            new.drain(..np);
+                            container
+                        }
+                        None => head,
+                    },
+                    _ => go(self, head)?,
+                };
+                if h == head && new == args { e } else { self.mk_apps(h, &new) }
+            }
+            Node::FVar(serial, ty, val) => {
+                let new = go(self, ty)?;
+                if val != crate::heap::NONE {
+                    return decline("internal: a variable with a value in a constructor");
+                }
+                if new == ty { e } else { self.mk_cell(new, serial, 0) }
+            }
+            _ => self.rebuilt(e, &mut go)?,
+        };
+        done.insert(e, r);
+        Ok(r)
     }
 
     fn build_motive_ty(&mut self, ctx: &mut IndCtx, j: usize, elim: LevelId) -> R<ExprId> {
@@ -723,7 +1067,7 @@ impl Kernel {
             field.rec = None;
             return Ok(());
         }
-        let mut cur = fty;
+        let (mut cur, mut unfolded) = (fty, fty != field.ty);
         let mut arg_vars: Vec<ExprId> = Vec::new();
         loop {
             match self.node(cur) {
@@ -732,11 +1076,15 @@ impl Kernel {
                     if self.mentions_block(dom, &ctx.block_set) {
                         return reject("a recursive occurrence is not strictly positive");
                     }
+                    if unfolded && self.holds_let(dom) {
+                        self.text.let_unfolded.set(true)
+                    }
                     let dom = self.whnf(dom)?;
                     let v = self.open(dom);
                     arg_vars.push(v);
-                    cur = self.instantiate(body, v);
-                    cur = self.whnf(cur)?;
+                    let as_is = self.instantiate(body, v);
+                    cur = self.whnf(as_is)?;
+                    unfolded |= cur != as_is;
                     // `Nat -> K Nat S`: nothing of the block is left, so the field is not recursive
                     if !self.mentions_block(cur, &ctx.block_set) {
                         self.close(arg_vars.len() as u32);
@@ -749,24 +1097,15 @@ impl Kernel {
         }
         let (h, args) = self.spine(cur);
         let mut matched: Option<(usize, Vec<ExprId>)> = None;
-        for j in 0..ctx.types.len() {
-            let td = &ctx.types[j];
-            if !td.is_aux {
-                if self.same_term(h, td.head) && args.len() == ctx.num_params as usize + td.num_indices as usize {
-                    if self.same_terms(&args[..ctx.num_params as usize], &ctx.pvars) {
-                        matched = Some((j, args[ctx.num_params as usize..].to_vec()));
-                        break;
-                    }
-                }
-            } else {
-                let (eh, eargs) = self.spine(td.head);
-                if args.len() == eargs.len() + td.num_indices as usize
-                    && self.same_term(h, eh)
-                    && self.same_terms(&args[..eargs.len()], &eargs)
-                {
-                    matched = Some((j, args[eargs.len()..].to_vec()));
-                    break;
-                }
+        // by the constant that stands for the type here: a container that steps have brought to light is none of them
+        let np = ctx.num_params as usize;
+        for (j, td) in ctx.types.iter().enumerate() {
+            if self.same_term(h, td.stands)
+                && args.len() == np + td.num_indices as usize
+                && self.same_terms(&args[..np], &ctx.pvars)
+            {
+                matched = Some((j, args[np..].to_vec()));
+                break;
             }
         }
         let Some((j, indices)) = matched else {
@@ -776,6 +1115,9 @@ impl Kernel {
             if self.mentions_block(ix, &ctx.block_set) {
                 return reject("a type of the block occurs inside the indices of a recursive field");
             }
+        }
+        if unfolded && indices.iter().any(|&ix| self.holds_let(ix)) {
+            self.text.let_unfolded.set(true)
         }
         field.rec = Some(RecField { target: j, arg_vars, indices });
         Ok(())
@@ -833,12 +1175,19 @@ impl Kernel {
 
     /// Check the block, derive its recursors, compare them with the file's, add everything to the environment.
     pub fn add_inductive(&mut self, b: Block) -> R<()> {
+        #[cfg(audit)]
+        crate::engine::audit_count::begin(b.types.first().map_or(0, |t| t.name), &self.nm);
         self.guard()?;
         if b.types.is_empty() {
             if b.ctors.is_empty() && b.recs.is_empty() {
                 return Ok(());
             }
             return reject("inductive block has constructors or recursors but no types");
+        }
+        if !self.pre.waits.is_empty() {
+            let mut terms: Vec<ExprId> = b.types.iter().map(|x| x.ty).chain(b.ctors.iter().map(|x| x.ty)).collect();
+            terms.extend(b.recs.iter().flat_map(|x| x.rules.iter().map(|r| r.rhs).chain([x.ty])));
+            self.asks(&terms)
         }
         let uparams = b.types[0].uparams.clone();
         let num_params = b.types[0].num_params;
@@ -912,6 +1261,12 @@ impl Kernel {
                 return reject("a recursor's all list is not the block's types in order");
             }
         }
+        self.kept_names(&b)?;
+        self.text.let_seen.set(false);
+        self.text.let_unfolded.set(false);
+        for t in &b.types {
+            self.note_lets(&[t.ty])
+        }
         let block_levels = {
             let ls: Vec<LevelId> = uparams.iter().map(|&u| self.lv.mk(LNode::Param(u))).collect();
             self.lv.mk_list(&ls)
@@ -922,10 +1277,13 @@ impl Kernel {
         let mut ptypes: Vec<ExprId> = Vec::with_capacity(num_params as usize);
         let mut bodies: Vec<ExprId> = Vec::with_capacity(b.types.len());
         let mut levels: Vec<LevelId> = Vec::with_capacity(b.types.len());
+        // nothing of the block is visible yet: the question is the one every statement asks (`statement` in decl.rs),
+        // and the walk answers it
+        let up = self.lv.params_id(&uparams);
+        for t in &b.types {
+            self.type_of_block(t.ty, up, &uparams)?
+        }
         for (k, t) in b.types.iter().enumerate() {
-            self.check_closed_and_known(t.ty, &uparams)?;
-            let tt = self.infer(t.ty, true)?;
-            self.ensure_sort(tt)?;
             let mut cur = t.ty;
             if k == 0 {
                 for _ in 0..num_params {
@@ -939,7 +1297,7 @@ impl Kernel {
             } else {
                 for i in 0..num_params as usize {
                     let (dom, body) = self.peel_pi_param(cur)?;
-                    if !self.def_eq(dom, ptypes[i])? {
+                    if !self.def_eq_looked(dom, ptypes[i])? {
                         return reject("inductive types disagree on their parameter types");
                     }
                     cur = self.instantiate(body, pvars[i]);
@@ -972,7 +1330,11 @@ impl Kernel {
             types: Vec::new(),
             aux_keys: IdMap::default(),
             aux_queue: Vec::new(),
-            scanned: IdSet::default(),
+            replaced: IdMap::default(),
+            lines: IdMap::default(),
+            alike: Vec::new(),
+            marks: None,
+            unsure: IdMap::default(),
             has_flags,
             main_ctors_in: b.ctors.clone(),
         };
@@ -984,6 +1346,7 @@ impl Kernel {
                 is_aux: false,
                 head,
                 app_prefix: pv,
+                stands: head,
                 num_indices: t.num_indices,
                 level: levels[k],
                 body_after_params: bodies[k],
@@ -994,51 +1357,41 @@ impl Kernel {
                 type_ty: t.ty,
             });
         }
-        // set the flags we know now, add the main types and constructors to the environment
-        if has_flags {
-            for (i, t) in b.types.iter().enumerate() {
-                ctx.types[i].flags = t.flags.unwrap();
-            }
-        } else {
-            for i in 0..b.types.len() {
-                let td = &ctx.types[i];
-                ctx.types[i].flags = Flags {
-                    is_rec: false,
-                    is_impredicative: false,
-                    is_k: false,
-                    has_projections: td.ctors.len() == 1 && td.num_indices == 0,
-                    has_eta: false,
-                    has_large_elim: false,
-                };
-            }
+        // Until the flags are checked the block's types are declared without any: nothing that is asked on the way there (the
+        // parameters of the constructors, the nested types, the sorts of the fields) may lean on what the file claims.
+        // The older format has no flags; they are derived from the sorts
+        for td in &mut ctx.types {
+            td.flags = BARE
         }
         self.add_main_types(&ctx, 0)?;
-        // parse the main constructors (opening their field variables, kept open)
-        for c in &b.ctors {
-            let k = match b.types.iter().position(|t| t.name == c.induct) {
-                Some(k) => k,
-                None => return reject("constructor belongs to no type of the block"),
-            };
-            let head = ctx.types[k].head;
-            let pv = ctx.pvars.clone();
-            let ni = ctx.types[k].num_indices;
-            let expected = self.mk_apps(head, &pv);
-            let cd = self.parse_ctor(&mut ctx, c.ty, c.name, block_levels, &pv, expected, ni, c.num_fields)?;
-            ctx.types[k].ctors.push(cd);
-        }
-        // nested occurrences (breadth-first: main fields first, then the auxiliary types in order)
-        for k in 0..b.types.len() {
-            for ci in 0..ctx.types[k].ctors.len() {
-                let flds: Vec<ExprId> = ctx.types[k].ctors[ci].fields.iter().map(|f| f.raw).collect();
-                for fty in flds {
-                    self.scan_nested_expr(&mut ctx, fty)?;
+        // parse the main constructors (opening their field variables, kept open), type by type: the nested occurrences
+        // are found on the way and numbered in this order, then those in the fields of the auxiliary types
+        let open = self.depth;
+        loop {
+            for k in 0..b.types.len() {
+                for c in b.ctors.iter().filter(|c| c.induct == b.types[k].name) {
+                    let head = ctx.types[k].head;
+                    let pv = ctx.pvars.clone();
+                    let ni = ctx.types[k].num_indices;
+                    let expected = self.mk_apps(head, &pv);
+                    let ty = self.marked(&mut ctx, c.ty, num_params as usize)?;
+                    let cd = self.parse_ctor(&mut ctx, ty, c.ty, c.name, block_levels, &pv, expected, ni, c.num_fields)?;
+                    ctx.types[k].ctors.push(cd);
                 }
             }
+            self.process_aux_queue(&mut ctx)?;
+            if !self.format_320 || ctx.marks.is_some() || !self.names_matter(&ctx)? {
+                break;
+            }
+            self.begin_with_names(&mut ctx, open)?
         }
-        self.process_aux_queue(&mut ctx)?;
         let num_main = b.types.len();
         let num_aux = ctx.types.len() - num_main;
         let num_ext = ctx.types.len();
+        let copied: Vec<NameId> = ctx.types[num_main..].iter().map(|t| t.name).collect();
+        for d in copied.iter().filter_map(|&c| self.env.get(c)) {
+            self.note_lets(&[d.ty])
+        }
 
         // is_rec is a property of the block and of its constructors' types as they are written: a field counts when its
         // domain names a type of the block, also where reduction would forget the name. (A nested type comes from such
@@ -1058,16 +1411,10 @@ impl Kernel {
             }
         }
 
-        // field sorts
-        for k in 0..num_ext {
-            for ci in 0..ctx.types[k].ctors.len() {
-                for fi in 0..ctx.types[k].ctors[ci].fields.len() {
-                    let fty = ctx.types[k].ctors[ci].fields[fi].ty;
-                    let tt = self.infer(fty, true)?;
-                    let s = self.ensure_sort(tt)?;
-                    ctx.types[k].ctors[ci].fields[fi].sort = Some(s);
-                }
-            }
+        // format 3.1.0 derives the flags from the sorts of the fields; else they are asked for below, when the
+        // constructors' types are checked
+        if !has_flags {
+            self.field_sorts(&mut ctx, true)?
         }
 
         // ---- flags ----
@@ -1125,8 +1472,14 @@ impl Kernel {
             }
             let imp = impred.unwrap_or(false);
             let lg = large.unwrap_or(false);
-            for t in &b.types {
+            if b.types.iter().any(|t| self.env.induct(t.name).map_or(true, |i| i.flags != BARE)) {
+                return decline("internal: a block's type had flags before they were checked");
+            }
+            self.copied_flags(&copied, imp)?;
+            // from here on they are the file's
+            for (i, t) in b.types.iter().enumerate() {
                 self.env.remove(t.name);
+                ctx.types[i].flags = t.flags.unwrap()
             }
             self.add_main_types(&ctx, num_aux as u32)?;
             for j in num_main..num_ext {
@@ -1158,7 +1511,9 @@ impl Kernel {
                 f.has_projections = td.ctors.len() == 1 && td.num_indices == 0 && !imp;
                 f.has_eta = f.has_projections && !block_is_rec;
                 f.is_k = zero && !imp && num_ext == 1 && td.ctors.len() == 1 && td.ctors[0].num_fields == 0;
-                f.has_large_elim = if !zero {
+                // a level that may be 0 (`Sort u`) is one of a proposition for some u: only one that is never 0 eliminates
+                // into every sort whatever the constructors are
+                f.has_large_elim = if lv.is_never_zero(td.level) {
                     true
                 } else if num_ext != 1 {
                     false
@@ -1196,14 +1551,40 @@ impl Kernel {
             self.add_main_types(&ctx, num_aux as u32)?;
         }
 
+        self.copied_names(&b, copied.clone())?;
+
         // ---- well-typedness of every constructor type ----
+        // A main constructor's type stands in the file, and the walk judges it as it judges a statement. The
+        // environment is the one the plain rules had here: the block's types with their final flags, no constructor.
+        // What the walk and the engine remember beyond the block stays true when the constructors come: a "yes" does,
+        // because the environment only grows: what the block still takes back after this walk are its copies of
+        // containers, whose names no file can write, and the recursors, behind the last walk (`alike.rs`, condition 9;
+        // `Env::remove`). A "no" that the engine keeps (pairs of nodes in `neg`, types without "one
+        // value" in `unit`, among them a Pi into such a type) could turn into a "yes" only by structure eta or by "one
+        // value": no other rule about terms that can stand here reads a type's constructor. A projection out of a type
+        // of the block is refused here (rule 3), and its constructors and recursors are not declared. Both rules need
+        // `has_eta`, which was accepted above only when no domain of a constructor's type, as it is written, names the
+        // block (`block_is_rec`); `parse_ctor` found none in the indices of a result either. So no term of such a type
+        // occurs in these types, and none is compared.
         for k in 0..num_ext {
             for ci in 0..ctx.types[k].ctors.len() {
                 let cty = ctx.types[k].ctors[ci].closed_ty;
-                self.check_closed_and_known(cty, &uparams)?;
-                let tt = self.infer(cty, true)?;
-                self.ensure_sort(tt)?;
+                if has_flags && k < num_main {
+                    self.type_of_block(cty, up, &uparams)?;
+                } else {
+                    self.check_closed_and_known(cty, &uparams)?;
+                    let tt = self.infer(cty, true)?;
+                    self.ensure_sort(tt)?;
+                }
             }
+        }
+        if num_aux > 0 {
+            self.text_with_copies(&ctx)?
+        }
+        // The constructors' types are well typed, and with them every domain: the sort of a field has only to be read
+        // off.
+        if has_flags {
+            self.field_sorts(&mut ctx, false)?
         }
         // Only now: the types of the constructors were judged with nothing but the block's types declared. A
         // constructor's type that names a constructor of its own block, or projects from a field whose type is in the
@@ -1236,6 +1617,10 @@ impl Kernel {
                     ctx.types[k].ctors[ci].fields[fi] = f;
                 }
             }
+        }
+
+        if num_aux > 0 {
+            self.copies_back(&mut ctx)?
         }
 
         // ---- recursors ----
@@ -1330,6 +1715,15 @@ impl Kernel {
             rec_rules.push(rules);
         }
 
+        // The levels made for the copies' constructors have numbers of their own (`Levels::made`); here only how they are
+        // written counts, and a recursor written as the file's is the file's node.
+        if num_aux > 0 {
+            let mut done = IdMap::default();
+            for t in rec_tys.iter_mut().chain(rec_rules.iter_mut().flatten().map(|r| &mut r.rhs)) {
+                *t = self.levels_as_written(*t, &mut done)?
+            }
+        }
+
         // Add the derived recursors temporarily: the file's recursor types and rules are compared with
         // them, and the rules mention the recursors themselves.
         for j in 0..num_ext {
@@ -1386,7 +1780,7 @@ impl Kernel {
                     self.check_closed_and_known(r.ty, &rec_uparams[j])?;
                     let t = self.infer(r.ty, true)?;
                     self.ensure_sort(t)?;
-                    self.def_eq(r.ty, rec_tys[j])?
+                    self.def_eq_looked(r.ty, rec_tys[j])?
                 };
                 if !ok {
                     if crate::read::SWITCHES && std::env::var_os("LKE_DEBUG_IND").is_some() {
@@ -1412,7 +1806,7 @@ impl Kernel {
                     let ok = self.lam_count(fr.rhs) == self.lam_count(d.rhs) && {
                         self.check_closed_and_known(fr.rhs, &rec_uparams[j])?;
                         let _ = self.infer(fr.rhs, true)?;
-                        self.def_eq(fr.rhs, d.rhs)?
+                        self.def_eq_looked(fr.rhs, d.rhs)?
                     };
                     if !ok {
                         return reject("a recursor rule's right side does not match");
@@ -1422,6 +1816,9 @@ impl Kernel {
         }
         if matched.len() != num_ext {
             return reject("a derived recursor is missing from the file");
+        }
+        if self.text.let_seen.get() || self.text.let_unfolded.get() {
+            self.flags_of_lets(&b, copied)?
         }
 
         // Put the file's own spelling of the recursor types and rules into the environment (they are
@@ -1447,6 +1844,57 @@ impl Kernel {
             })?;
         }
         self.close(ctx.num_params);
+        Ok(())
+    }
+
+    /// A type of the file, checked by the front that checks every statement: closed, its level parameters among
+    /// `uparams` (interned: `up`), its constants visible, well typed, a type. The variables this block has open are not
+    /// in it and count from 0 again inside.
+    fn type_of_block(&mut self, ty: ExprId, up: u32, uparams: &[NameId]) -> R<()> {
+        if !crate::heap::is_file(ty) {
+            crate::heap::limit("a type of an inductive block that is not in the file")
+        }
+        let open = std::mem::replace(&mut self.depth, 0);
+        self.check_type(ty, up)?;
+        self.depth = open;
+        // the plain rules say the same, whole and without a limit of steps
+        if cfg!(audit) {
+            let mut plain = || -> R<()> {
+                self.check_closed_and_known(ty, uparams)?;
+                let t = self.infer(ty, true)?;
+                self.ensure_sort(t).map(|_| ())
+            };
+            if let Err(Stop::Reject(m)) = plain() {
+                crate::heap::limit(&format!("AUDIT: a type of an inductive block was accepted by the walk, but: {m}"))
+            }
+        }
+        Ok(())
+    }
+
+    /// The sort of each field's type. `check`: the type is not known to be well typed.
+    fn field_sorts(&mut self, ctx: &mut IndCtx, check: bool) -> R<()> {
+        for td in &mut ctx.types {
+            for cd in &mut td.ctors {
+                for f in &mut cd.fields {
+                    let tt = self.infer(f.ty, check)?;
+                    let s = self.ensure_sort(tt)?;
+                    if cfg!(audit) && !check {
+                        let t = match self.infer(f.ty, true) {
+                            Ok(t) => self.ensure_sort(t),
+                            Err(e) => Err(e),
+                        };
+                        match t {
+                            Ok(l) if self.lv.eq(l, s) => {}
+                            Err(Stop::Decline(m)) => return decline(m),
+                            _ => crate::heap::limit(
+                                "AUDIT: the sort of a field that was read off is not the one the plain rules find",
+                            ),
+                        }
+                    }
+                    f.sort = Some(s);
+                }
+            }
+        }
         Ok(())
     }
 

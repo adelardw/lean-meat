@@ -96,6 +96,10 @@ pub struct Env {
     pub rules: Vec<[u32; 3]>,
     /// names added since the last `end_decl` (for the dangling-id guard)
     pub recent: Vec<NameId>,
+    /// the blocks with nested types, for `names_of_copies`
+    pub copied: Vec<crate::copies::Copied>,
+    /// a definition that reaches a literal over `BIG` came behind nodes that name it: from here on every pair is looked at
+    pub big_late: bool,
 }
 impl Env {
     pub fn new() -> Env {
@@ -115,13 +119,23 @@ impl Env {
             return reject("a name is declared twice");
         }
         let first = if let Kind::Induct(i) = &d.kind { i.ctors.first().copied() } else { None };
-        *crate::info::inf_mut(d.name) = crate::info::make(&d, up, &mut self.rules, first);
+        let i = crate::info::inf_mut(d.name);
+        let early = i.hint & crate::info::H_EARLY != 0;
+        *i = crate::info::make(&d, up, &mut self.rules, first);
+        // the nodes that name it already have no F_BIG, nor what stands over them
+        self.big_late |= early && i.hint & crate::heap::F_BIG != 0;
+        #[cfg(any(audit, tiny, narrow, alike_judge))]
+        crate::alike::declared(d.name);
         self.recent.push(d.name);
         self.decls[n] = Some(Box::new(d));
         Ok(())
     }
-    /// Only for the temporary declarations of an inductive block while it is checked.
+    /// Only for the temporary declarations of an inductive block while it is checked, and only while no walk can have seen
+    /// n: no check began after n was declared, or n is a copy, which no node of the file names. The walk keeps "well
+    /// typed" for the rest of the run (`alike.rs`, condition 9).
     pub fn remove(&mut self, n: NameId) {
+        #[cfg(any(audit, tiny, narrow, alike_judge))]
+        crate::alike::taken_back(n);
         self.decls[n as usize] = None;
         *crate::info::inf_mut(n) = Default::default();
     }

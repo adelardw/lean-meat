@@ -1,20 +1,27 @@
-//! A plain, sound checker for Lean 4 exports: exit code 0 accept, 1 reject, 2 decline (a limit or an unknown
+//! A plain checker for Lean 4 exports: exit code 0 accept, 1 reject, 2 decline (a limit or an unknown
 //! construct).
 #![allow(dead_code)]
+mod alike;
 mod clo;
+mod copies;
 mod decl;
 mod defeq;
 mod engine;
 #[cfg(audit)]
 mod engine_audit;
 mod engine_conv;
+mod engine_far;
+mod engine_force;
 mod engine_head;
 mod engine_inst;
 mod engine_loop;
+mod engine_same;
 mod engine_type;
 mod engine_walk;
 mod env;
 mod facts;
+#[cfg(any(audit, tiny))]
+mod gone;
 mod heap;
 mod inductive;
 mod infer;
@@ -22,9 +29,11 @@ mod info;
 mod json;
 mod kernel;
 mod level;
+mod look;
 mod memory;
 mod name;
 mod nat;
+mod native;
 mod pair;
 mod prelude;
 mod read;
@@ -32,7 +41,9 @@ mod read_fast;
 mod read_line;
 mod read_window;
 mod reduce;
+mod shape;
 mod subst;
+mod tables;
 mod walk;
 
 #[global_allocator]
@@ -51,10 +62,28 @@ fn check(path: &str) -> i32 {
             return 2;
         }
     };
-    let mut k = kernel::Kernel::new(size as usize);
+    let k = unsafe {
+        kernel::KERNEL_AT.write(kernel::Kernel::new(size as usize));
+        &mut *kernel::KERNEL_AT
+    };
     k.init_prelude();
     let code = match k.check_file(file) {
+        // the file may be right, but Lean's kernel refuses a number it needs (native.rs)
+        Ok(()) if k.ex.refused => {
+            eprintln!("decline: a number that is needed is too long for Lean's kernel");
+            2
+        }
+        // Lean's kernel goes by the name, whatever is declared under it (prelude.rs, asks, other_name)
+        Ok(()) if k.other_name() => {
+            eprintln!("decline: a name that Lean's kernel goes by is not declared as Lean declares it");
+            2
+        }
         Ok(()) => 0,
+        // "different" may come from an operation that was not computed (native.rs): no answer
+        Err(kernel::Stop::Reject(m)) if k.ex.unknown => {
+            eprintln!("decline: a number too long for us was not computed, and then: {m}");
+            2
+        }
         Err(kernel::Stop::Reject(m)) => {
             eprintln!("reject: {m}");
             1
@@ -68,13 +97,19 @@ fn check(path: &str) -> i32 {
     k.pair_report();
     #[cfg(audit)]
     k.en.ask.report();
-    std::mem::forget(k); // the process ends now: nobody needs the memory back piece by piece
+    #[cfg(audit)]
+    shape::judge::report();
+    #[cfg(any(audit, alike_judge))]
+    alike::report();
+    #[cfg(check_defer)]
+    eprintln!("checked congruences={}", unsafe { walk::VERIFY_PENDING });
+    // the kernel lies in a static: nobody gives its memory back piece by piece, the process ends now
     code
 }
 
-/// What `-C target-cpu=x86-64-v3` lets the compiler use, and ADX (`nat.rs`). Asked of the machine itself:
-/// `is_x86_feature_detected!` answers "yes" without looking for whatever the build is allowed to use, so it tests
-/// nothing here.
+/// What the build's `-C target-cpu=znver3` with the features outside x86-64-v3 switched off lets the compiler use
+/// (x86-64-v3), and ADX (`nat.rs`'s asm). Asked of the machine itself: `is_x86_feature_detected!` answers "yes"
+/// without looking for whatever the build is allowed to use, so it tests nothing here.
 #[inline(never)]
 fn machine_has_all() -> bool {
     use std::arch::x86_64::{__cpuid, __cpuid_count};
@@ -104,10 +139,17 @@ fn main() {
         eprintln!("usage: checker FILE");
         std::process::exit(2);
     };
-    // a panic is a bug of ours, not an answer: it must never look like "accept"
-    let t =
-        std::thread::Builder::new().stack_size((1 << 30) + (64 << 20)).spawn(move || std::process::exit(check(&path)));
-    // the thread ends the process with its answer; it comes back here only by a panic, or when there was no thread
-    let _ = t.map(|t| t.join());
-    std::process::exit(2);
+    // a panic is a bug of ours, not an answer: it must never look like "accept". It cannot unwind through the machine
+    // code that may stand below it (walk_app.rs, `extern "C"`), so it ends the program where it is
+    std::panic::set_hook(Box::new(|i| {
+        eprintln!("{i}");
+        std::process::exit(2)
+    }));
+    PATH.set(path).unwrap();
+    tables::on_our_stack(run)
+}
+static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Ends the process with the answer.
+extern "C" fn run() -> ! {
+    std::process::exit(check(PATH.get().unwrap()))
 }

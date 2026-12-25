@@ -31,7 +31,10 @@ pub const F_LP: u8 = 1; // a level parameter occurs
 
 // a loose variable of 64 or more was ever below: `mask` holds all variables and perhaps more, `range` is exact
 pub const F_WIDE: u8 = 2;
-pub const F_CELL: u8 = 4; // a CELL without a value occurs
+/// A literal over `BIG` occurs, or a constant whose value has this mark (`Info::hint`), in the node or in the value of a
+/// cell in it.
+pub const F_BIG: u8 = 4;
+pub const BIG: u64 = 1 << 24;
 /// Everything the rules ask of this node and of all below it is checked, for every context and all level parameters;
 /// what is left to the declaration is that the level parameters are its own (`LPSETS`) and that nothing is loose. Set
 /// by `pair_block` alone.
@@ -39,15 +42,17 @@ pub const F_CLEAN: u8 = 8;
 /// On an APP: the argument has the type the function wants, in every context and for all level parameters, provided
 /// function and argument are well typed. F_CLEAN is this and everything below. Set by `pair_block` alone.
 pub const F_ARG: u8 = 16;
+/// On a LET of the file: its line has `nondep` true. No rule asks for it (`Kernel::flags_of_lets`).
+pub const F_NONDEP: u8 = 32;
 /// On every node of the file except LET, PROJ and NAT: `c` is a td or 0 (see `Rec::c`). It says nothing about whether
 /// the node is well typed.
 pub const F_TD: u8 = 64;
 /// On every node of the file and on no other: a record without it is not there (yet), or the engine made it.
 pub const F_OK: u8 = 128;
 /// The flags a node gets from its children. The others belong to one node.
-const F_JOIN: u8 = F_LP | F_WIDE | F_CELL;
-/// Saturation marker. Never subtract from it directly. The full index
-/// lives in the BVAR payload, so a walk can recover the exact span.
+pub const F_JOIN: u8 = F_LP | F_WIDE | F_BIG;
+/// Saturated range. Recover it from the expression before subtracting a binder
+/// or enumerating substitutions. The 64-bit mask is conservative for wide terms.
 pub const RANGE_MAX: u16 = if cfg!(tiny) { 2100 } else { u16::MAX };
 // Fields that run full and have an exact way out. `--cfg narrow` makes them full almost at once: every answer must stay
 // as it is (rule 14). That build reads with the plain reader alone, whose templates write these fields themselves.
@@ -137,40 +142,81 @@ pub const fn lps(id: u32) -> *mut u32 {
 }
 pub const BASE: usize = 0x1000_0000_0000;
 pub const NODES: *mut Rec = BASE as *mut Rec;
-pub const MEMOS: *mut Memo = (BASE + (IDS << 5)) as *mut Memo;
+pub const PAGE: usize = 4096;
+/// The first address for a table behind one that ends at `end`: a page of its own, and one before it that nobody maps
+/// (module `tables`). The build `--cfg apart` leaves `far` bytes instead, so that every read outside of a table dies, not
+/// only the first ones behind its end.
+pub const fn behind(end: usize, far: usize) -> usize {
+    (end + PAGE - 1) / PAGE * PAGE + if cfg!(apart) { far } else { PAGE }
+}
+/// The bytes of a table with a `T` for each node that can be read for every u32, an id or not: what the machine code reads
+/// before it knows what it has. `--cfg apart`: for ids below `ids` only.
+pub const fn by_id<T>(ids: usize) -> usize {
+    (if cfg!(apart) { ids } else { 1 << 32 }) / NU as usize * std::mem::size_of::<T>() + 64
+}
+/// How far the big ones lie from each other there.
+pub const FAR: usize = 1 << 34;
+pub const MEMOS_AT: usize = behind(BASE + by_id::<Rec>(1 << 32), FAR);
+pub const MEMOS: *mut Memo = MEMOS_AT as *mut Memo;
 /// By file node: the context under which the node was walked (module `walk`). Of a CONST, which the walk never stamps:
 /// a slot of `pair`.
-pub const STAMPS: *mut u32 = (BASE + (IDS << 5) + (IDS << 4)) as *mut u32;
+pub const STAMPS: *mut u32 = STAMPS_AT as *mut u32;
+pub const STAMPS_AT: usize = behind(MEMOS_AT + by_id::<Memo>(1 << 32), FAR);
 /// Nodes of the file at most.
 pub const F_MAX: usize = number_of(E0) as usize;
 /// The first id a line of the file does not get any more: `put_file` ends the run with exit 2, and the reader's loop
 /// hands over before it comes near. `E0`, and in the tiny build an id that a file of 40 MB reaches, so that a test sees
 /// the end: the last node is checked, one more is exit 2.
 pub const F_END: u32 = if cfg!(tiny) { id_of(1 << 20) } else { E0 };
-/// By file node: id of the exact set of level parameters below (module `level`); written only when F_LP is set.
-pub const LPSETS: *mut u32 = (BASE + (IDS << 5) + (IDS << 4) + F_MAX * 4) as *mut u32;
+/// By file node: a word that says whether the node is there and names the exact set of level parameters below it
+/// (`facts::Sets`); 0: not there.
+pub const LPSETS: *mut u32 = LPSETS_AT as *mut u32;
+pub const LPSETS_AT: usize = behind(STAMPS_AT + by_id::<u32>(E0 as usize), FAR);
 /// The hash table of the file's nodes and the one of the engine's nodes.
-pub const FTAB_AT: usize = BASE + (IDS << 5) + (IDS << 4) + F_MAX * 8;
+pub const FTAB_AT: usize = behind(LPSETS_AT + by_id::<u32>(E0 as usize), FAR);
+/// The bytes of each of the three at their largest.
+pub const TAB_BYTES: usize = 4 << 30;
 pub const FTAB: *mut u32 = FTAB_AT as *mut u32;
-pub const ETAB_AT: usize = BASE + (IDS << 5) + (IDS << 4) + F_MAX * 16;
+pub const ETAB_AT: usize = behind(FTAB_AT + TAB_BYTES, FAR);
 const ETAB: *mut u32 = ETAB_AT as *mut u32;
-/// First address after everything here.
-pub const HEAP_END: usize = BASE + (IDS << 5) + (IDS << 4) + F_MAX * 24;
+/// The engine's applications have a table of their own: who finds a node there with the two parts has found the
+/// application, and need not ask what kind of node it is. `ETAB` holds the engine's other nodes.
+pub const ATAB_AT: usize = behind(ETAB_AT + TAB_BYTES, FAR);
+const ATAB: *mut u32 = ATAB_AT as *mut u32;
+/// By node: the last search that met it (`Search`).
+const SEEN: *mut u32 = SEEN_AT as *mut u32;
+pub const SEEN_AT: usize = behind(ATAB_AT + TAB_BYTES, FAR);
+/// Here the next module's tables begin.
+pub const HEAP_END: usize = behind(SEEN_AT + by_id::<u32>(1 << 32), FAR);
 const ETAB_BITS: u32 = 29; // slots of the engine's table at its largest: E_MAX nodes fill half of it
-/// Its size after a reset, and the size it goes to when that is half full: big enough for E_KEEP nodes, so that a node
-/// is entered twice at most.
+/// Initial and large-file capacities. Keep room for an entire cache epoch
+/// at half load. An individual declaration may still grow the table.
 const ETAB_MIN: usize = if cfg!(tiny) { 1 << 10 } else { 1 << 23 };
-const ETAB_BIG: usize = if cfg!(tiny) { 1 << 12 } else { 1 << 26 };
+const ETAB_BIG: usize = if cfg!(tiny) { 1 << 12 } else { 1 << 28 };
+/// The same for the table of all other nodes, which are fewer: one in eight on `mathlib`.
+const OTAB_MIN: usize = if cfg!(tiny) { 1 << 8 } else { 1 << 22 };
+/// The last number of a counter that tells one use of a table from the next (`round` in walk_eq.rs, `check` in engine.rs, `gen`
+/// in kernel.rs, `WALKS` in pair_one.rs). After it comes 1 again, and whoever holds the table empties it at that moment. One
+/// less than a power of two. `--cfg tiny`: every file gets there.
+pub const LAST_ROUND: u32 = if cfg!(tiny) { 3 } else { u32::MAX };
+/// The first number a variable of the engine does not get any more: the record holds the highest one below, plus 1, in 16 bits,
+/// and the number of the next variable has to fit, too. More is exit 2. The judge of the audit build names many more.
+pub const SERIALS: u32 = if cfg!(all(tiny, not(audit))) { 2_099 } else { u16::MAX as u32 - 1 };
+/// So often the engine's nodes may be dropped in one run; more is exit 2: an era is never given out twice.
+const ERAS: u32 = if cfg!(tiny) { 20_000 } else { u32::MAX };
+/// So many searches in one run (`Search`); more is exit 2.
+const SEARCHES: u32 = if cfg!(tiny) { 20_000 } else { u32::MAX };
 /// The engine's nodes are dropped at the next declaration when there are more than this (memory: about 60 bytes each).
-pub const E_KEEP: u32 = if cfg!(tiny) { 0 } else { 33_000_000 };
+pub const E_KEEP: u32 = if cfg!(tiny) { 0 } else { 103_000_000 };
+const _: () = assert!((E_KEEP as usize) < ETAB_BIG / 2);
 /// More nodes of the engine: exit 2. Every node is then below `IDS`, and what packs an id with other bits leaves it
 /// room for that (rule 13).
-const E_MAX: u32 = 1 << 28;
+pub const E_MAX: u32 = 1 << 28;
 const _: () = assert!(
     F_MAX + (E_MAX as usize) < IDS
         && IDS * NU as usize <= 1 << 32
         && E_MAX as usize * 2 <= 1 << ETAB_BITS
-        && (4usize << ETAB_BITS) <= F_MAX * 8
+        && (4usize << ETAB_BITS) <= TAB_BYTES
 );
 
 extern "C" {
@@ -188,35 +234,49 @@ pub fn map_fixed(at: usize, len: usize) {
 /// too, but then the system does this work; the C library's `memset` clears a long range with one instruction that a
 /// count takes for one. So whatever is longer than 2 KB comes here. `clear` stores to all of `at .. at + len`,
 /// `clear_all` to a table, `wipe` looks first and stores where something stands, for a range of which a good part was
-/// never touched (a page that is only read takes no memory): there `at` is a multiple of 128, and it goes on to the
-/// next multiple of 128 behind the end. All of these are tables of 32-bit words.
+/// never touched (a page that is only read takes no memory): there `at` is a multiple of 512, and it goes on to the
+/// next multiple of 512 behind the end. All of these are tables of 32-bit words.
 pub fn clear(at: usize, len: usize) {
-    let (n, rest) = (len / 128, len % 128);
+    use std::arch::x86_64::*;
+    let whole = len & !(TURN - 1);
     unsafe {
-        if n != 0 {
-            std::arch::asm!("vpxor {z}, {z}, {z}", "2:", "vmovdqu [{p}], {z:y}", "vmovdqu [{p} + 32], {z:y}", "vmovdqu [{p} + 64], {z:y}", "vmovdqu [{p} + 96], {z:y}", "add {p}, 128", "dec {n}", "jnz 2b",
-            z = out(xmm_reg) _, p = inout(reg) at => _, n = inout(reg) n => _, options(nostack))
+        // the compiler does not learn that these are zeros: it would call `memset`
+        let zero: __m256i;
+        std::arch::asm!("vpxor {z}, {z}, {z}", z = out(ymm_reg) zero, options(pure, nomem, nostack));
+        for p in (at..at + whole).step_by(TURN) {
+            (0..TURN / 32).for_each(|i| _mm256_storeu_si256((p as *mut __m256i).add(i), zero))
         }
-        for i in (len - rest..len).step_by(4) {
+        for i in (whole..len).step_by(4) {
             std::ptr::write_volatile((at + i) as *mut u32, 0)
         }
     }
 }
+/// The bytes that `clear` and `wipe` do in one turn.
+const TURN: usize = 512;
 /// Zero is a valid value of every T used here: numbers and records of numbers.
 pub fn clear_all<T: Copy>(table: &mut [T]) {
     const { assert!(std::mem::size_of::<T>() % 4 == 0 && std::mem::align_of::<T>() >= 4) }
     clear(table.as_mut_ptr() as usize, std::mem::size_of_val(table))
 }
+/// `v` gets n entries; the new ones are zero. A call: whoever needs it is a hot function on a rare way.
+#[cold]
+#[inline(never)]
+pub fn longer<T: Copy>(v: &mut Vec<T>, n: usize) {
+    const { assert!(std::mem::size_of::<T>() % 4 == 0 && std::mem::align_of::<T>() >= 4) }
+    let new = n - v.len();
+    v.reserve(new);
+    clear(v.spare_capacity_mut().as_mut_ptr() as usize, new * std::mem::size_of::<T>());
+    unsafe { v.set_len(n) }
+}
 fn wipe(at: usize, len: usize) {
     use std::arch::x86_64::*;
-    let (mut p, end) = (at as *const __m256i, at + len);
-    while (p as usize) < end {
+    for p in (at..at + len).step_by(TURN) {
         unsafe {
-            let x = _mm256_or_si256(_mm256_or_si256(*p, *p.add(1)), _mm256_or_si256(*p.add(2), *p.add(3)));
+            let at = |i: usize| *(p as *const __m256i).add(i);
+            let x = (1..TURN / 32).fold(at(0), |x, i| _mm256_or_si256(x, at(i)));
             if _mm256_testz_si256(x, x) == 0 {
-                clear(p as usize, 128)
+                clear(p, TURN)
             }
-            p = p.add(4);
         }
     }
 }
@@ -263,6 +323,10 @@ pub fn set_arg(i: u32) {
     unsafe { (*rec(i)).flags |= F_ARG }
 }
 #[inline(always)]
+pub fn set_nondep(i: u32) {
+    unsafe { (*rec(i)).flags |= F_NONDEP }
+}
+#[inline(always)]
 pub fn set_clean(i: u32) {
     unsafe { (*rec(i)).flags |= F_CLEAN }
 }
@@ -300,23 +364,37 @@ fn nargs_slow(mut n: u32) -> usize {
 }
 
 /// 32 bits: no table has more slots than that (`rehash`). The assembler loop of `read_fast` has the same function.
+/// The seed is `b`, not the tag: the tag is compared on the way anyway, and `crc32(b, a | b << 32)` is still a hash
+/// of (a, b) alone ((a, b) -> (a ^ b, b) loses nothing). With `c != 0` the seed is `crc32(b, c)`.
 #[inline(always)]
-pub fn hash(tag: u8, a: u32, b: u32, c: u32) -> usize {
+pub fn hash(_tag: u8, a: u32, b: u32, c: u32) -> usize {
     use std::arch::x86_64::*;
     unsafe {
-        let seed = if c == 0 { tag as u32 } else { _mm_crc32_u32(tag as u32, c) };
+        let seed = if c == 0 { b } else { _mm_crc32_u32(b, c) };
         _mm_crc32_u64(seed as u64, a as u64 | (b as u64) << 32) as usize
     }
 }
 
-// Keep the digest beside the immutable literal so table growth never rereads its limbs.
-// Equal hashes still require equality of the complete natural number.
-#[derive(PartialEq, Eq)]
-struct Literal(u64, Rc<Nat>);
-impl std::hash::Hash for Literal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.0);
-    }
+/// `hash` in machine code, for a node whose third word is 0: rcx from the register `key` with the two words. The seed is
+/// the second word: `crc32` reads the lower half of rcx. It stands here beside its twin, and `engine_loop.rs` has no
+/// other. Where the two differ a node is made twice, which costs time and changes no answer: `made_right` finds that out.
+macro_rules! node_hash {
+    () => {
+        ".macro NODE_HASH key\n    rorx rcx, \\key, 32\n    crc32 rcx, \\key\n.endm\n"
+    };
+}
+pub(crate) use node_hash;
+
+/// The place of an application in the engine's table: the upper word of the product. 64 bits of the factor count, so nodes
+/// with numbers in a row stand two or three places apart.
+pub const APP_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+#[inline(always)]
+pub fn app_hash(key: u64) -> usize {
+    (key as u128 * APP_MUL as u128 >> 64) as usize
+}
+#[inline(always)]
+fn app_key(a: u32, b: u32) -> u64 {
+    a as u64 | (b as u64) << 32
 }
 
 pub struct Exprs {
@@ -324,26 +402,57 @@ pub struct Exprs {
     pub nfile: u32,
     /// the next node of the engine gets this id
     pub neng: u32,
-    /// the first id for which the engine's table is too full
+    /// the first id for which the engine's table of applications may be too full
     pub efull: u32,
     pub ftab: usize, // slots of the file's table
-    pub(crate) etab: usize,
+    pub(crate) etab: usize, // slots of the engine's table of all nodes but applications
+    /// so many more until it is half full
+    pub oleft: u32,
+    pub(crate) atab: usize, // slots of the engine's table of applications
     /// While the reader makes nodes they are nodes of the file.
     pub reading: bool,
     /// Look each node of the file up before it is made, so that equal terms keep one id. The reader leaves it out as
     /// long as the file does not repeat itself (`enter` finds that out).
     pub dedup: bool,
+    /// a line has given an expression again that stands in an earlier line
+    pub merged: bool,
     /// `enter` met a node that an earlier line has made already.
     pub repeats: bool,
     /// changes when the engine's nodes are dropped: a memo that keeps ids holds it, or is cleared at the same time
     pub era: u32,
+    /// the number of the last `Search`
+    searches: std::cell::Cell<u32>,
     pub bigs: Vec<Rc<Nat>>,
     /// bytes of `bigs`
     long: u64,
     /// a constant with the name of a native operation is not Lean's (prelude.rs, enable): it is unfolded, however long
     /// the numbers are
     pub foreign: bool,
-    lit_big: crate::name::TextMap<Literal, u32>,
+    /// a native operation was left as it is because of a limit of ours (`native::Long::Over`): from now on a "no" may
+    /// be wrong, and the file is declined where it would be rejected. Never cleared: memos outlive a declaration.
+    pub unknown: bool,
+    /// Lean's kernel refuses a number that a comparison or a reduction of this run asked for (`native.rs`), where it asks
+    /// for it, too: the file is not accepted, though what it says may be true. Never cleared, but by `quietly`.
+    pub refused: bool,
+    /// how often that happened
+    pub refusals: u64,
+    /// the question is asked once more, and definitions are opened in the order of Lean's kernel where ours is another one
+    pub in_order: bool,
+    /// `refusals` when the running comparison began
+    pub clean: u64,
+    /// an attempt is running (`quietly`): the first number that Lean's kernel refuses ends it
+    pub quiet: bool,
+    /// the look does something whose place in the order of Lean's kernel was never asked for (`Kernel::beside`)
+    pub unsure: bool,
+    /// a look for a refused number is running (look.rs): no shortcut that Lean's kernel does not have
+    pub look: bool,
+    /// the declaration that is checked reaches a literal over `BIG`: its questions are looked at
+    pub watch: bool,
+    /// a look ends when more nodes than this are made; else u32::MAX
+    pub room: u32,
+    /// what the looks of the run have cost (`Kernel::look_spent`)
+    pub spent: std::cell::Cell<u64>,
+    lit_big: crate::name::TextMap<Rc<Nat>, u32>,
     pub strs: Vec<Box<str>>,
     lit_str: crate::name::TextMap<Box<str>, u32>,
     pub bytes: Vec<Box<[u8]>>,
@@ -377,7 +486,9 @@ fn facts(tag: u8, a: u32, b: u32, c: u32, id: u32, lp: bool) -> Rec {
         if x.range < RANGE_MAX {
             x.range.saturating_sub(1)
         } else {
-            (x.extent() - 1).min(RANGE_MAX as u32) as u16
+            let span = x.extent();
+            if span as usize >= crate::clo::DEPTH { limit("too many open binders") }
+            (span - 1).min(RANGE_MAX as u32) as u16
         }
     };
     let under = |x: &Rec| x.mask >> 1 | if x.range as u32 > MASK_BITS { 1 << (MASK_BITS - 1) } else { 0 };
@@ -423,17 +534,21 @@ fn facts(tag: u8, a: u32, b: u32, c: u32, id: u32, lp: bool) -> Rec {
             }
             r.range = if a < RANGE_MAX as u32 - 1 { a as u16 + 1 } else { RANGE_MAX };
         }
-        SORT | CONST => {
-            r.flags = if lp { F_LP } else { 0 };
+        SORT => r.flags = if lp { F_LP } else { 0 },
+        CONST => r.flags = if lp { F_LP } else { 0 } | crate::info::inf(a).hint & F_BIG,
+        NAT => {
+            if c != 0 || a as u64 | (b as u64) << 32 > BIG {
+                r.flags = F_BIG
+            }
         }
         CELL => {
-            if b >= u16::MAX as u32 - 1 {
+            if b >= SERIALS {
                 limit("too many open binders")
             }
             // the type of a variable can mention variables of a higher number: the engine names them by type and count
             // (`e_serial`)
             r.cell = (b as u16 + 1).max(nd(a).cell).max(if c == 0 { 0 } else { nd(c).cell });
-            r.flags = if c == 0 { F_CELL } else { 0 };
+            r.flags = if c == 0 { 0 } else { nd(c).flags & F_BIG };
         }
         _ => {}
     }
@@ -443,29 +558,88 @@ fn facts(tag: u8, a: u32, b: u32, c: u32, id: u32, lp: bool) -> Rec {
     r
 }
 
-/// The engine's table of so many slots, a power of two, is half full when this id is given out.
-fn efull(etab: usize) -> u32 {
-    E0 + id_of(etab as u32 / 2)
+/// Are the joined flags of this node what its parts say? The judge of the reader's loop, which writes them itself.
+#[cfg(audit)]
+pub fn flags_stand(id: u32) -> bool {
+    let r = nd(id);
+    // whether a level or a list of levels has a parameter is asked elsewhere
+    let of = if matches!(r.tag, SORT | CONST) { F_JOIN & !F_LP } else { F_JOIN };
+    (facts(r.tag, r.a, r.b, key_c(r), id, false).flags ^ r.flags) & of == 0
+}
+
+/// A walk through a term that meets each node once: a set of nodes that costs one word a node and nothing to begin.
+/// A number is never given out twice, so what an earlier search left says nothing to a later one, nor does it to a node
+/// that got an id which was given out before; 0 is no number of one.
+#[derive(Clone, Copy)]
+pub struct Search(u32);
+impl Search {
+    /// x was not met so far.
+    #[inline(always)]
+    pub fn first(self, x: u32) -> bool {
+        unsafe { std::mem::replace(&mut *entry_of(SEEN, x), self.0) != self.0 }
+    }
+}
+impl Exprs {
+    #[inline(always)]
+    pub fn search(&self) -> Search {
+        if self.searches.get() == SEARCHES {
+            limit("too many searches")
+        }
+        self.searches.set(self.searches.get() + 1);
+        Search(self.searches.get())
+    }
+}
+
+/// The engine's table of applications of so many slots, a power of two, is at most half full when this id is given out.
+fn efull(atab: usize) -> u32 {
+    E0 + id_of(atab as u32 / 2)
 }
 impl Exprs {
     /// `bytes`: size of the export, for the size of the file's table.
     pub fn new(bytes: usize) -> Exprs {
-        map_fixed(BASE, HEAP_END - BASE);
-        // Reserve twice the estimated node count for shorter linear probes. Keep the 2/3 growth rule.
-        let slots = (bytes / 20).next_power_of_two().clamp(1 << 16, 1 << 30);
+        forget_extent();
+        // a line of an export has 40 bytes or more; at most 2/3 of the slots are used, else the table grows
+        let slots = (bytes / 40).next_power_of_two().clamp(1 << 16, 1 << 30);
+        // a declaration's check makes a node or so for every 180 bytes of a library's export (5.4 per KB on Lean's own,
+        // 6.0 on Lake's): a file that would fill the first table begins with the next one. A wrong guess costs one growth
+        let atab = if !cfg!(tiny) && bytes / 180 > ETAB_MIN / 2 { ETAB_BIG } else { ETAB_MIN };
+        // Estimate non-application nodes from export bytes using the same
+        // density as atab and the observed one-in-eight share. Avoid a full
+        // scan of all engine nodes to rehash only the non-applications.
+        // Keep the original geometric capacities and the 50% growth rule.
+        let etab = if !cfg!(tiny) && bytes / (180 * 8) > OTAB_MIN / 2 {
+            8 * OTAB_MIN
+        } else {
+            OTAB_MIN
+        };
         Exprs {
             nfile: id_of(1),
             neng: E0,
             ftab: slots,
-            efull: efull(ETAB_MIN),
-            etab: ETAB_MIN,
+            efull: efull(atab),
+            etab,
+            oleft: etab as u32 / 2,
+            atab,
             reading: false,
             dedup: true,
+            merged: false,
             repeats: false,
             era: 1,
+            searches: Default::default(),
             bigs: vec![],
             long: 0,
             foreign: false,
+            unknown: false,
+            refused: false,
+            unsure: false,
+            refusals: 0,
+            in_order: false,
+            clean: 0,
+            quiet: false,
+            look: false,
+            watch: false,
+            room: u32::MAX,
+            spent: Default::default(),
             lit_big: Default::default(),
             strs: vec![],
             lit_str: Default::default(),
@@ -532,9 +706,30 @@ impl Exprs {
     pub fn has_fvar(&self, e: ExprId) -> bool {
         nd(e).cell != 0
     }
-    #[inline]
+    /// A CELL without a value occurs in e. What the types and the values of its cells say does not count.
     pub fn open_fvar(&self, e: ExprId) -> bool {
-        nd(e).flags & F_CELL != 0
+        let (seen, mut todo, mut met, mut open) = (self.search(), vec![e], 0, false);
+        while let Some(x) = todo.pop() {
+            let r = nd(x);
+            if r.cell == 0 || !seen.first(x) {
+                continue;
+            }
+            met += 1;
+            match r.tag {
+                CELL if r.c == 0 => {
+                    open = true;
+                    break;
+                }
+                APP | LAM | PI => todo.extend([r.a, r.b]),
+                LET => todo.extend([r.a, r.b, r.c]),
+                PROJ => todo.push(r.c),
+                _ => {}
+            }
+        }
+        if self.look {
+            self.spent.set(self.spent.get() + met)
+        }
+        open
     }
 
     // ------------------------------------------------------------------------------------------ making nodes
@@ -544,6 +739,11 @@ impl Exprs {
         match tag {
             APP => self.app(a, b),
             LAM | PI => self.binder(tag, a, b),
+            CONST => self.intern_simple::<CONST>(a, b, c, lp),
+            SORT => self.intern_simple::<SORT>(a, b, c, lp),
+            BVAR => self.intern_simple::<BVAR>(a, b, c, lp),
+            CELL => self.intern_simple::<CELL>(a, b, c, lp),
+            PROJ => self.intern_simple::<PROJ>(a, b, c, lp),
             _ => self.mk_any(tag, a, b, c, lp),
         }
     }
@@ -551,10 +751,20 @@ impl Exprs {
     /// file, and that nobody is reading.
     #[inline(never)]
     pub fn app(&mut self, a: u32, b: u32) -> u32 {
+        self.app_here(a, b)
+    }
+    /// The same inside its caller: for a loop that builds a spine.
+    #[inline(always)]
+    pub fn app_here(&mut self, a: u32, b: u32) -> u32 {
         if a | b < E0 {
-            return self.mk_any(APP, a, b, 0, false);
+            if self.reading {
+                return self.mk_any(APP, a, b, 0, false);
+            }
+            if let Ok(id) = find(FTAB, self.ftab, hash(APP, a, b, 0), APP, a, b, 0) {
+                return id;
+            }
         }
-        match find2(self.etab, hash(APP, a, b, 0), APP, a, b) {
+        match find_app(self.atab, app_key(a, b)) {
             Ok(id) => id,
             Err(slot) => self.app_new(a, b, slot),
         }
@@ -576,7 +786,7 @@ impl Exprs {
                     limit("AUDIT: the facts of an application")
                 }
             }
-            *ETAB.add(slot) = id;
+            *ATAB.add(slot) = id;
         }
         self.neng = id + NU;
         id
@@ -592,14 +802,48 @@ impl Exprs {
             Err(slot) => slot,
         };
         let id = self.neng;
-        if id >= self.efull {
+        if id >= self.efull || self.oleft == 0 {
             return self.mk_any(tag, a, b, 0, false);
         }
         unsafe {
             *rec(id) = if tag == LAM { facts(LAM, a, b, 0, id, false) } else { facts(PI, a, b, 0, id, false) };
             *ETAB.add(slot) = id;
         }
+        self.oleft -= 1;
         self.neng = id + NU;
+        id
+    }
+    /// Specialize the probes by kind. The file reader can have dedup
+    /// disabled, so it always uses the ordinary insertion path. For
+    /// generated expressions, search the file first if it can have a
+    /// match. A record is reused only after all of its key fields agree.
+    #[inline(never)]
+    fn intern_simple<const TAG: u8>(&mut self, a: u32, b: u32, c: u32, lp: bool) -> u32 {
+        if self.reading {
+            return self.mk_any(TAG, a, b, c, lp);
+        }
+        let h = hash(TAG, a, b, c);
+        if TAG != CELL && (TAG != PROJ || c < E0) {
+            if let Ok(id) = find(FTAB, self.ftab, h, TAG, a, b, c) {
+                return id;
+            }
+        }
+        // File nodes can be added later. Never cache an ETAB hit
+        // ahead of a possible FTAB hit.
+        let slot = match find(ETAB, self.etab, h, TAG, a, b, c) {
+            Ok(id) => return id,
+            Err(slot) => slot,
+        };
+        let id = self.neng;
+        if id >= self.efull || self.oleft == 0 {
+            return self.mk_any(TAG, a, b, c, lp);
+        }
+        unsafe {
+            *rec(id) = facts(TAG, a, b, c, id, lp);
+            *ETAB.add(slot) = id;
+        }
+        self.neng = id + NU;
+        self.oleft -= 1;
         id
     }
     #[inline(never)]
@@ -633,7 +877,12 @@ impl Exprs {
                 return id;
             }
         }
-        match find(ETAB, self.etab, h, tag, a, b, c) {
+        let (tab, found) = if tag == APP {
+            (ATAB, find_app(self.atab, app_key(a, b)))
+        } else {
+            (ETAB, find(ETAB, self.etab, h, tag, a, b, c))
+        };
+        match found {
             Ok(id) => id,
             Err(slot) => {
                 let id = self.neng;
@@ -642,13 +891,17 @@ impl Exprs {
                 }
                 unsafe {
                     *rec(id) = facts(tag, a, b, c, id, lp);
-                    *ETAB.add(slot) = id;
+                    *tab.add(slot) = id;
                 }
-                if self.made() as usize * 2 > self.etab {
-                    self.neng += NU;
+                self.neng += NU;
+                if tag != APP {
+                    if self.oleft == 0 {
+                        self.grow_others()
+                    }
+                    self.oleft -= 1
+                }
+                if self.made() as usize * 2 > self.atab {
                     self.grow(false)
-                } else {
-                    self.neng += NU
                 }
                 id
             }
@@ -664,6 +917,10 @@ impl Exprs {
         r.flags |= F_OK | if matches!(tag, LET | PROJ | NAT) { 0 } else { F_TD };
         unsafe { *rec(id) = r }
         self.nfile += NU;
+        if tag == CONST {
+            crate::info::early(a)
+        }
+        crate::alike::hash_node(id);
         id
     }
     /// Enter a node of the file into the table, before the engine makes its next node. If an earlier node says the
@@ -733,6 +990,9 @@ impl Exprs {
     }
     /// Forget the file's nodes from `first` on.
     pub fn drop_file(&mut self, first: u32) {
+        forget_extent();
+        #[cfg(any(audit, tiny, narrow, alike_judge))]
+        crate::alike::none_from(first);
         let n = number_of(self.nfile - first) as usize;
         unsafe {
             clear(rec(first) as usize, n * 32);
@@ -744,23 +1004,69 @@ impl Exprs {
     #[cold]
     #[inline(never)]
     fn grow(&mut self, file: bool) {
-        self.rehash(file, if file { 2 * self.ftab } else { (2 * self.etab).max(ETAB_BIG) });
+        self.rehash(file, if file { 2 * self.ftab } else { (2 * self.atab).max(ETAB_BIG) });
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow_others(&mut self) {
+        // Above 32M slots, double instead of allocating 1 GiB at once.
+        // Rehash every non-application and retain the same load limit.
+        if self.etab >= 1 << ETAB_BITS {
+            limit("too many terms for the table")
+        }
+        let factor = if self.etab >= 1 << 25 { 2 } else { 8 };
+        let new = (factor * self.etab).min(1 << ETAB_BITS);
+        clear(ETAB as usize, self.etab * 4);
+        #[cfg(any(audit, tiny))]
+        cleared(ETAB as usize, new * 4);
+        for id in ids(E0, self.neng) {
+            let r = nd(id);
+            if r.tag == APP {
+                continue;
+            }
+            let mut i = hash(r.tag, r.a, r.b, key_c(r)) & (new - 1);
+            unsafe {
+                while *ETAB.add(i) != 0 {
+                    i = (i + 1) & (new - 1)
+                }
+                *ETAB.add(i) = id;
+            }
+        }
+        self.oleft = (new - self.etab) as u32 / 2;
+        self.etab = new;
+        crate::engine_loop::loop_tables(self.atab, self.etab, self.efull)
     }
     fn rehash(&mut self, file: bool, new: usize) {
         let (tab, old, from, to) =
-            if file { (FTAB, self.ftab, id_of(1), self.nfile) } else { (ETAB, self.etab, E0, self.neng) };
+            if file { (FTAB, self.ftab, id_of(1), self.nfile) } else { (ATAB, self.atab, E0, self.neng) };
         if new > if file { 1 << 30 } else { 1 << ETAB_BITS } {
             limit("too many terms for the table")
         }
         clear(tab as usize, old * 4);
         #[cfg(any(audit, tiny))]
         cleared(tab as usize, new * 4);
-        for id in ids(from, to) {
+        'ids: for id in ids(from, to) {
             let r = nd(id);
-            let h = hash(r.tag, r.a, r.b, key_c(r));
+            // of the engine's nodes only the applications: the others have a table of their own
+            let h = if file {
+                hash(r.tag, r.a, r.b, key_c(r))
+            } else if r.tag == APP {
+                app_hash(app_key(r.a, r.b))
+            } else {
+                continue;
+            };
             let mut i = h & (new - 1);
             unsafe {
                 while *tab.add(i) != 0 {
+                    // Up to the next declaration every line has a node, one that repeats an earlier line too. The
+                    // table holds the first of them (`enter`, which says `repeats`): with all of them in it, n equal
+                    // lines would cost n * n / 2 steps here
+                    if file {
+                        let old = nd(*tab.add(i));
+                        if (old.a, old.b, old.tag) == (r.a, r.b, r.tag) && key_c(old) == key_c(r) {
+                            continue 'ids;
+                        }
+                    }
                     i = (i + 1) & (new - 1)
                 }
                 *tab.add(i) = id;
@@ -770,18 +1076,28 @@ impl Exprs {
             self.ftab = new;
             crate::engine_loop::loop_ftab(new)
         } else {
-            (self.etab, self.efull) = (new, efull(new))
+            (self.atab, self.efull) = (new, efull(new));
+            crate::engine_loop::loop_tables(self.atab, self.etab, self.efull)
         }
     }
     /// Drop every node the engine made, and all memos of the engine. Only between declarations; whoever keeps ids of
     /// the engine elsewhere clears them at the same moment (`Kernel::clear_engine`).
     pub fn reset(&mut self) {
+        // no `..`: a new field must be listed here or the build fails. Of the engine's nodes speak the first two; the
+        // others are the file's, or literals, or a table's size, or say how a question stands
+        #[rustfmt::skip]
+        let Exprs {
+            neng: _, oleft: _, era: _,
+            nfile: _, ftab: _, efull: _, etab: _, atab: _, reading: _, dedup: _, repeats: _, merged: _, bigs: _, long: _, foreign: _, unknown: _, refused: _, unsure: _, refusals: _,
+            searches: _, in_order: _, clean: _, quiet: _, look: _, watch: _, room: _, spent: _, lit_big: _, strs: _, lit_str: _, bytes: _, lit_bytes: _,
+        } = self;
         let n = self.made() as usize;
         // a little more than what is in use: a record is written before it is known whether the node is new
         clear(rec(E0) as usize, n * 32 + 8192);
         wipe(MEMOS as usize, self.filed() * 16 + 8192);
         clear(entry_of(MEMOS, E0) as usize, n * 16 + 8192);
         clear(ETAB as usize, self.etab * 4);
+        clear(ATAB as usize, self.atab * 4);
         #[cfg(any(audit, tiny))]
         {
             const MORE: usize = 1 << 16; // and behind the end
@@ -789,10 +1105,15 @@ impl Exprs {
             cleared(MEMOS as usize, self.filed() * 16 + MORE);
             cleared(entry_of(MEMOS, E0) as usize, n * 16 + MORE);
             cleared(ETAB as usize, self.etab * 4 + MORE);
+            cleared(ATAB as usize, self.atab * 4 + MORE);
         }
         self.neng = E0;
-        (self.etab, self.efull) = (ETAB_MIN, efull(ETAB_MIN));
-        self.era = self.era.checked_add(1).expect("too many resets");
+        // both tables keep their size: who needed the large one once needs it again
+        self.oleft = self.etab as u32 / 2;
+        if self.era == ERAS {
+            limit("too many resets")
+        }
+        self.era += 1;
     }
 
     // ------------------------------------------------------------------------------------------ literals
@@ -845,7 +1166,24 @@ fn find(tab: *mut u32, slots: usize, h: usize, tag: u8, a: u32, b: u32, c: u32) 
         i = (i + 1) & mask;
     }
 }
-/// `find` among the engine's nodes for a tag whose content is the two words `a` and `b`.
+/// `find` among the engine's applications: no other node is there.
+#[inline(always)]
+fn find_app(slots: usize, key: u64) -> Result<u32, usize> {
+    let mask = slots - 1;
+    let mut i = app_hash(key) & mask;
+    loop {
+        let id = unsafe { *ATAB.add(i) };
+        if id == 0 {
+            return Err(i);
+        }
+        // `a` and `b` in one read, through the pointer to the whole record (as `find2`)
+        if unsafe { *(nd(id) as *const Rec).byte_add(std::mem::offset_of!(Rec, a)).cast::<u64>() } == key {
+            return Ok(id);
+        }
+        i = (i + 1) & mask;
+    }
+}
+/// `find` among the engine's other nodes for a tag whose content is the two words `a` and `b`.
 #[inline(always)]
 fn find2(slots: usize, h: usize, tag: u8, a: u32, b: u32) -> Result<u32, usize> {
     let (mask, key) = (slots - 1, a as u64 | (b as u64) << 32);
@@ -856,20 +1194,40 @@ fn find2(slots: usize, h: usize, tag: u8, a: u32, b: u32) -> Result<u32, usize> 
             return Err(i);
         }
         let r = nd(id);
-        if unsafe { *(&r.a as *const u32 as *const u64) } == key && r.tag == tag {
+        // `a` and `b` in one read, through the pointer to the whole record
+        const _: () = assert!(std::mem::offset_of!(Rec, a) % 8 == 0 && std::mem::offset_of!(Rec, b) == std::mem::offset_of!(Rec, a) + 4);
+        if unsafe { *(r as *const Rec).byte_add(std::mem::offset_of!(Rec, a)).cast::<u64>() } == key && r.tag == tag {
             return Ok(id);
         }
         i = (i + 1) & mask;
     }
 }
-/// `facts(APP, a, b, ..)` written to `to`, on whole words. `work` needs no case for closed terms: it is 0 on both sides
-/// then. Is the record of an application what `facts` makes of its parts? (Yes for every other node.)
-#[cfg(any(audit, shadow))]
-pub fn app_is_right(id: u32) -> bool {
-    let r = nd(id);
-    let w = |r: &Rec| unsafe { *(r as *const Rec as *const [u64; 4]) };
-    r.tag != APP || w(&facts(APP, r.a, r.b, 0, id, false)) == w(r)
+impl Exprs {
+    /// Is the record of an engine's application or binder what `facts` makes of its parts, and does a look for its content
+    /// find this very node? The machine code that made it wrote it at the place that `hash` or `app_hash` says, and it had
+    /// asked the file's table where both parts are of the file. (Yes for every other node.)
+    #[cfg(any(audit, shadow))]
+    pub fn made_right(&self, id: u32) -> bool {
+        let r = nd(id);
+        let w = |r: &Rec| unsafe { *(r as *const Rec as *const [u64; 4]) };
+        let h = hash(r.tag, r.a, r.b, 0);
+        if r.tag == CONST {
+            // the loop looks for it itself: one that a table has already must not be made again
+            return find2(self.etab, h, CONST, r.a, r.b) == Ok(id)
+                && find(FTAB, self.ftab, h, CONST, r.a, r.b, 0).is_err();
+        }
+        if !matches!(r.tag, APP | LAM | PI) {
+            return true;
+        }
+        let found =
+            if r.tag == APP { find_app(self.atab, app_key(r.a, r.b)) } else { find2(self.etab, h, r.tag, r.a, r.b) };
+        w(&facts(r.tag, r.a, r.b, 0, id, false)) == w(r)
+            && found == Ok(id)
+            && ((r.a | r.b) >= E0 || find(FTAB, self.ftab, h, r.tag, r.a, r.b, 0).is_err())
+    }
 }
+/// `facts(APP, a, b, ..)` written to `to`, on whole words. `work` needs no case for closed terms: it is 0 on both sides
+/// then.
 #[inline(always)]
 unsafe fn app_facts(to: *mut Rec, a: u32, b: u32) {
     if cfg!(narrow) {
@@ -897,7 +1255,7 @@ unsafe fn app_facts(to: *mut Rec, a: u32, b: u32) {
     let r =
         _mm_blend_epi16::<0b0011_0000>(_mm_blend_epi16::<0b1000_1100>(tf, _mm_blend_epi16::<0b0000_1100>(sum, f)), up);
     (*to).mask = nd(a).mask | nd(b).mask;
-    *(&mut (*to).a as *mut u32 as *mut u64) = a as u64 | (b as u64) << 32;
+    to.byte_add(std::mem::offset_of!(Rec, a)).cast::<u64>().write(app_key(a, b));
     _mm_store_si128((to as *mut __m128i).add(1), r);
 }
 impl Rec {
@@ -917,9 +1275,26 @@ impl Rec {
     }
 }
 
+// Building a long chain of binders asks for the previous body's exact
+// extent at every step. Cache only the last *file* record. Its structural
+// children are immutable until the reader rolls back. Temporary records
+// and local copies must never be cached by address. Zero is no record.
+thread_local! {
+    static LAST_EXTENT: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(crate) fn forget_extent() {
+    LAST_EXTENT.with(|last| last.set((0, 0)));
+}
+
 #[cold]
 #[inline(never)]
 fn exact_extent(root: &Rec) -> u32 {
+    let addr = root as *const Rec as usize;
+    let (previous, span) = LAST_EXTENT.with(|last| last.get());
+    if addr == previous {
+        return span;
+    }
     // Only traverse saturated children. An unsaturated child is exact,
     // including the effect of every binder below it.
     // Bound cumulative work when many consecutive binders saturate.
@@ -933,7 +1308,7 @@ fn exact_extent(root: &Rec) -> u32 {
     let (mut r, mut d) = (root, 0u32);
     loop {
         match r.tag {
-            BVAR => top = top.max(r.a.saturating_add(1).saturating_sub(d)),
+            BVAR => top = top.max(r.a.saturating_sub(d).saturating_add((r.a >= d) as u32)),
             APP => stack.extend([(r.a, d), (r.b, d)]),
             LAM | PI => stack.extend([(r.a, d), (r.b, d + 1)]),
             LET => stack.extend([(r.a, d), (r.b, d), (r.c, d + 1)]),
@@ -948,12 +1323,17 @@ fn exact_extent(root: &Rec) -> u32 {
                     };
                     left.set(rest);
                 });
+                if (rec(NU) as usize..rec(E0) as usize).contains(&addr) {
+                    LAST_EXTENT.with(|last| last.set((addr, top)));
+                }
                 return top;
             };
             r = nd(x);
             d = depth;
             if r.range < RANGE_MAX {
                 top = top.max((r.range as u32).saturating_sub(d));
+            } else if rec(x) as usize == previous {
+                top = top.max(span.saturating_sub(d));
             } else if seen.insert((x, d)) {
                 if seen.len() > 1 << 20 { limit("too many deep expression paths"); }
                 break;
@@ -983,6 +1363,7 @@ impl Kernel {
         if let Some(&c) = m.get(&e) {
             return c;
         }
+        crate::tables::deep();
         let r = *nd(e);
         let lp = r.flags & F_LP != 0;
         let n = match r.tag {
@@ -1021,6 +1402,7 @@ impl Kernel {
         self.ex.mk(APP, f, a, 0, false)
     }
     pub fn mk_apps(&mut self, f: ExprId, args: &[ExprId]) -> ExprId {
+        self.look_visit(args.len());
         args.iter().fold(f, |f, &a| self.mk_app(f, a))
     }
     pub fn mk_lam(&mut self, t: ExprId, b: ExprId) -> ExprId {
@@ -1043,19 +1425,21 @@ impl Kernel {
         if let Some(v) = n.to_u64() {
             return self.mk_nat64(v);
         }
+        // it is made in any case, so it is paid for in any case
+        if self.ex.look && self.look_long(n.limb_count() as u64).is_err() {
+            self.look_spent(8 * n.limb_count() as u32)
+        }
         let ex = &mut self.ex;
-        use std::collections::hash_map::Entry;
-        let i = match ex.lit_big.entry(Literal(n.literal_digest(), n)) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let n = &e.key().1;
+        let i = match ex.lit_big.get(&n) {
+            Some(&i) => i,
+            None => {
                 let i = ex.bigs.len() as u32;
                 ex.long += n.bits() / 8;
                 if ex.long > LONG && ex.foreign {
                     limit("long numbers under an operation that is not Lean's")
                 }
                 ex.bigs.push(n.clone());
-                e.insert(i);
+                ex.lit_big.insert(n, i);
                 i
             }
         };
@@ -1095,6 +1479,7 @@ impl Kernel {
     /// The head of an application and its arguments in order: `f a b` gives `(f, [a, b])`.
     pub fn spine(&self, e: ExprId) -> (ExprId, Vec<ExprId>) {
         let n = nargs(e);
+        self.look_visit(n);
         let mut args = vec![0; n];
         let mut x = e;
         for i in (0..n).rev() {
@@ -1144,15 +1529,3 @@ macro_rules! asks {
     }};
 }
 pub(crate) use asks;
-
-#[test]
-fn literal_table_resolves_digest_collisions() {
-    let a = Rc::new(Nat::from_u64(1).shl(100));
-    let b = Rc::new(Nat::from_u64(3).shl(100));
-    let mut table = crate::name::TextMap::default();
-    table.insert(Literal(17, a.clone()), 1u32);
-    table.insert(Literal(17, b.clone()), 2);
-    table.reserve(4096);
-    assert_eq!(table.get(&Literal(17, Rc::new((*a).clone()))), Some(&1));
-    assert_eq!(table.get(&Literal(17, b)), Some(&2));
-}

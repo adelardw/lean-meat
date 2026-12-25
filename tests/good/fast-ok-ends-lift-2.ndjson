@@ -1,0 +1,104 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"4b0b4e960f459d46bcc702df65fcda065cba602f","version":"4.38.0-rc1"}}}
+{"in": 1, "str": {"pre": 0, "str": "D"}}
+{"succ":0,"il":1}
+{"ie":0,"sort":1}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"in": 2, "str": {"pre": 0, "str": "G"}}
+{"ie":1,"sort":0}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"in": 3, "str": {"pre": 0, "str": "c"}}
+{"ie":2,"const":{"name":1,"us":[]}}
+{"axiom":{"name":3,"levelParams":[],"type":2,"isUnsafe":false}}
+{"in": 4, "str": {"pre": 0, "str": "P"}}
+{"in": 5, "str": {"pre": 0, "str": "_"}}
+{"ie":3,"forallE":{"name":5,"type":2,"body":1,"binderInfo":"default"}}
+{"axiom":{"name":4,"levelParams":[],"type":3,"isUnsafe":false}}
+{"in": 6, "str": {"pre": 0, "str": "use"}}
+{"in": 7, "str": {"pre": 0, "str": "x"}}
+{"ie":4,"const":{"name":4,"us":[]}}
+{"ie":5,"bvar":0}
+{"ie":6,"app":{"fn":4,"arg":5}}
+{"ie":7,"const":{"name":2,"us":[]}}
+{"ie":8,"forallE":{"name":5,"type":6,"body":7,"binderInfo":"default"}}
+{"ie":9,"forallE":{"name":7,"type":2,"body":8,"binderInfo":"default"}}
+{"axiom":{"name":6,"levelParams":[],"type":9,"isUnsafe":false}}
+{"in": 8, "str": {"pre": 0, "str": "g0"}}
+{"ie":10,"forallE":{"name":5,"type":2,"body":2,"binderInfo":"default"}}
+{"axiom":{"name":8,"levelParams":[],"type":10,"isUnsafe":false}}
+{"in": 9, "str": {"pre": 0, "str": "g1"}}
+{"axiom":{"name":9,"levelParams":[],"type":10,"isUnsafe":false}}
+{"in": 10, "str": {"pre": 0, "str": "g2"}}
+{"axiom":{"name":10,"levelParams":[],"type":10,"isUnsafe":false}}
+{"in": 11, "str": {"pre": 0, "str": "s"}}
+{"in": 12, "str": {"pre": 0, "str": "z"}}
+{"in": 13, "str": {"pre": 0, "str": "h"}}
+{"ie":11,"const":{"name":8,"us":[]}}
+{"ie":12,"app":{"fn":11,"arg":5}}
+{"ie":13,"app":{"fn":11,"arg":12}}
+{"ie":14,"app":{"fn":4,"arg":13}}
+{"ie":15,"forallE":{"name":13,"type":14,"body":7,"binderInfo":"default"}}
+{"ie":16,"forallE":{"name":12,"type":2,"body":15,"binderInfo":"default"}}
+{"ie":17,"const":{"name":6,"us":[]}}
+{"ie":18,"bvar":1}
+{"ie":19,"app":{"fn":11,"arg":18}}
+{"ie":20,"app":{"fn":11,"arg":19}}
+{"ie":21,"app":{"fn":17,"arg":20}}
+{"ie":22,"app":{"fn":21,"arg":5}}
+{"ie":23,"lam":{"name":13,"type":14,"body":22,"binderInfo":"default"}}
+{"ie":24,"lam":{"name":12,"type":2,"body":23,"binderInfo":"default"}}
+{"thm":{"name":11,"levelParams":[],"type":16,"value":24,"all":[11]}}
+{"in": 14, "str": {"pre": 0, "str": "o1"}}
+{"ie":25,"const":{"name":9,"us":[]}}
+{"ie":26,"app":{"fn":25,"arg":5}}
+{"ie":27,"app":{"fn":25,"arg":26}}
+{"ie":28,"app":{"fn":4,"arg":27}}
+{"ie":29,"forallE":{"name":13,"type":28,"body":7,"binderInfo":"default"}}
+{"ie":30,"forallE":{"name":12,"type":2,"body":29,"binderInfo":"default"}}
+{"ie":31,"app":{"fn":25,"arg":18}}
+{"ie":32,"app":{"fn":25,"arg":31}}
+{"ie":33,"app":{"fn":17,"arg":32}}
+{"ie":34,"app":{"fn":33,"arg":5}}
+{"ie":35,"lam":{"name":13,"type":28,"body":34,"binderInfo":"default"}}
+{"ie":36,"lam":{"name":12,"type":2,"body":35,"binderInfo":"default"}}
+{"thm":{"name":14,"levelParams":[],"type":30,"value":36,"all":[14]}}
+{"in": 15, "str": {"pre": 0, "str": "o2"}}
+{"ie":37,"const":{"name":10,"us":[]}}
+{"ie":38,"app":{"fn":37,"arg":5}}
+{"ie":39,"app":{"fn":37,"arg":38}}
+{"ie":40,"app":{"fn":4,"arg":39}}
+{"ie":41,"forallE":{"name":13,"type":40,"body":7,"binderInfo":"default"}}
+{"ie":42,"forallE":{"name":12,"type":2,"body":41,"binderInfo":"default"}}
+{"ie":43,"app":{"fn":37,"arg":18}}
+{"ie":44,"app":{"fn":37,"arg":43}}
+{"ie":45,"app":{"fn":17,"arg":44}}
+{"ie":46,"app":{"fn":45,"arg":5}}
+{"ie":47,"lam":{"name":13,"type":40,"body":46,"binderInfo":"default"}}
+{"ie":48,"lam":{"name":12,"type":2,"body":47,"binderInfo":"default"}}
+{"thm":{"name":15,"levelParams":[],"type":42,"value":48,"all":[15]}}
+{"in": 16, "str": {"pre": 0, "str": "t"}}
+{"in": 17, "str": {"pre": 0, "str": "w0"}}
+{"in": 18, "str": {"pre": 0, "str": "w1"}}
+{"in": 19, "str": {"pre": 0, "str": "w2"}}
+{"in": 20, "str": {"pre": 0, "str": "w3"}}
+{"in": 21, "str": {"pre": 0, "str": "w4"}}
+{"ie":49,"forallE":{"name":21,"type":2,"body":7,"binderInfo":"default"}}
+{"ie":50,"forallE":{"name":20,"type":2,"body":49,"binderInfo":"default"}}
+{"ie":51,"forallE":{"name":19,"type":2,"body":50,"binderInfo":"default"}}
+{"ie":52,"forallE":{"name":18,"type":2,"body":51,"binderInfo":"default"}}
+{"ie":53,"forallE":{"name":17,"type":2,"body":52,"binderInfo":"default"}}
+{"ie":54,"forallE":{"name":13,"type":14,"body":53,"binderInfo":"default"}}
+{"ie":55,"forallE":{"name":12,"type":2,"body":54,"binderInfo":"default"}}
+{"ie":56,"bvar":6}
+{"ie":57,"app":{"fn":11,"arg":56}}
+{"ie":58,"app":{"fn":11,"arg":57}}
+{"ie":59,"app":{"fn":17,"arg":58}}
+{"ie":60,"bvar":5}
+{"ie":61,"app":{"fn":59,"arg":60}}
+{"ie":62,"lam":{"name":21,"type":2,"body":61,"binderInfo":"default"}}
+{"ie":63,"lam":{"name":20,"type":2,"body":62,"binderInfo":"default"}}
+{"ie":64,"lam":{"name":19,"type":2,"body":63,"binderInfo":"default"}}
+{"ie":65,"lam":{"name":18,"type":2,"body":64,"binderInfo":"default"}}
+{"ie":66,"lam":{"name":17,"type":2,"body":65,"binderInfo":"default"}}
+{"ie":67,"lam":{"name":13,"type":14,"body":66,"binderInfo":"default"}}
+{"ie":68,"lam":{"name":12,"type":2,"body":67,"binderInfo":"default"}}
+{"thm":{"name":16,"levelParams":[],"type":55,"value":68,"all":[16]}}

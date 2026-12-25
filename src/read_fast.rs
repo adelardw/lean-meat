@@ -1,5 +1,5 @@
-//! The three shapes that make up 93 of 100 lines, by template: `app`, one handler for each pair of digit counts, `lam`
-//! and `forallE`.
+//! Nearly all lines by template, in one loop (`lke_read_lines`): `app`, one handler for each pair of digit counts, `lam`
+//! and `forallE`, constants, and names.
 //!
 //! Nothing here is believed. The pattern of 32 bytes only guesses which handler fits (`CLASS`). The handler compares
 //! every byte of the line with what it has to be (a test changes each byte of each shape) and *collects* the
@@ -7,13 +7,25 @@
 //! collected differences are looked at when the run of such lines ends, before anybody uses a node. If there is one,
 //! all lines of the run are taken back and read again with the cursor (`read_line`) and the plain reader, which alone
 //! refuses. Until then a handler may compute nonsense, but it cannot leave the tables: a child's id has at most 32
-//! bits, and NODES and LPSETS can be read for all of them; what is written goes to the run's own nodes.
+//! bits, and NODES, LPSETS and the hashes of copies can be read for all of them; a name's number is compared before
+//! it is used; what is written goes to the run's own nodes and names, and there is room for as many as the bytes in
+//! front of the loop can hold (`Fast::clear`, `Names::clear`).
 //!
 //! A child must be an earlier line: a record that is not there yet is zero and lacks F_OK, which is collected as well.
+//! So nothing may be left in the record of a node that is not there. A handler writes to one node only, the next one
+//! (`own`), after its last way out, and then counts it. The run that ends clears the next one all the same
+//! (`Kernel::nothing_behind`), and the audit build looks before that whether there was something to clear.
+//!
+//! What the loop does not know it leaves to Rust (`run`) with nothing done: a constant whose list of levels stood in no
+//! constant before or is longer than 14 bytes, or whose name is not declared with so many levels; a name whose text has
+//! a backslash, a control character or a byte above 127, or whose hash is in the table. A list of levels is known by
+//! all its bytes and their number (`list_key`). Names added by a run that is taken back stay interned and have no number
+//! in the file.
 use crate::facts::*;
 use crate::heap::*;
 use crate::kernel::*;
-use crate::read::{name_limit, Tables};
+use crate::name::{FILE_NAMES, HASH, LIST_AT, NAMES_AT, NUM as NUM_NAME, STATE, TAB_AT};
+use crate::read::Tables;
 use crate::read_line::Cur;
 use crate::read_window::Window;
 use std::arch::x86_64::*;
@@ -24,11 +36,15 @@ type W = __m128i;
 
 // ------------------------------------------------------------------------------------------ the shapes and their
 // constants class 0: none; 1 ..= 81: app, (digits of arg - 1) * 9 + digits of fn
-const LAM0: u8 = 82; // default, implicit, the two long ones
-const PI0: u8 = 85; // default, implicit, instImplicit; strictImplicit has no handler
-const NINE: u8 = 10; // + NINE: the same, when numbers may have nine digits: not in the assembler loop
-/// A binder from its body on, `B,"name":N,"type":`: + (digits of B - 1) * 7 + digits of N - 1; at most 8 and 7 digits.
-const BODY0: u8 = 100;
+const LAM0: u16 = 82; // default, implicit, the two long ones
+const PI0: u16 = 85; // default, implicit, instImplicit; strictImplicit has no handler
+const NINE: u16 = 10; // + NINE: the same, when numbers may have nine digits
+/// A binder from its body on, `B,"name":N,"type":`: + (digits of B - 1) * 7 + digits of N - 1; at most 9 and 7 digits.
+const BODY0: u16 = 100;
+const BODY: usize = 63;
+/// A constant: + (digits of the name - 1) * LISTS + bytes of the list of levels, at most 7 digits and LISTS - 1 bytes.
+const CONST0: u16 = BODY0 + BODY as u16;
+const LISTS: usize = 15;
 const KINDS: [&[u8]; 4] = [b"default", b"implicit", b"instImplicit", b"strictImplicit"];
 
 /// `{"app":{"arg":` has 14 bytes; the window a line is guessed from begins behind them.
@@ -64,6 +80,14 @@ const fn window(la: usize, lf: usize) -> ([u8; 32], [u8; 32]) {
     }
     (low, span)
 }
+/// `digits` without the one more: the number itself.
+const fn plain(n: usize) -> [u8; 8] {
+    let mut k = digits(n);
+    if n > 0 {
+        k[7] = b'0'
+    }
+    k
+}
 /// What to take from the last 8 bytes of a number of n digits: its digits, plus one in the last place (a node's id is
 /// its number + 1). Subtracted with saturation, 255 gives 0.
 const fn digits(n: usize) -> [u8; 8] {
@@ -80,16 +104,14 @@ const fn digits(n: usize) -> [u8; 8] {
 const fn two(a: [u8; 8], b: [u8; 8]) -> [u8; 16] {
     put(put([0; 16], 0, &a), 8, &b)
 }
-/// The leading digits of 9-digit numbers into the low bytes of the words 0, 2 (fn) and 1, 3 (arg).
+/// The leading digits of 9-digit numbers into the low bytes of the dwords 2 (fn) and 3 (arg).
 const fn leads(la: usize, lf: usize) -> [u8; 16] {
     let mut k = [0x80u8; 16];
     if lf == 9 {
-        k[0] = (la + 6) as u8;
-        k[8] = k[0]
+        k[8] = (la + 6) as u8;
     }
     if la == 9 {
-        k[4] = 0;
-        k[12] = 0
+        k[12] = 0;
     }
     k
 }
@@ -113,10 +135,19 @@ const fn joined(first: bool) -> [u8; 32] {
     }
     k[26] = 255;
     k[27] = 255;
-    k[29] = F_LP | F_WIDE | F_CELL | if first { F_TD } else { F_OK };
+    k[29] = F_JOIN | if first { F_TD } else { F_OK };
     k[31] = 255;
     k
 }
+// LKE_APP packs this mask to zero words independently of validation.
+const _: () = {
+    let m = joined(false);
+    let mut i = 0;
+    while i < 32 {
+        assert!(i32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]) <= 0);
+        i += 4;
+    }
+};
 const fn record(tag: u8, nargs: u8) -> [u8; 32] {
     put([0; 32], 28, &[tag, 0, nargs, 0])
 }
@@ -166,24 +197,23 @@ fn opaque(mut x: V) -> V {
 /// memory.
 #[derive(Clone, Copy)]
 struct Run {
-    q: *const u8,   // the line's window: HEAD bytes behind its begin
-    j: isize,       // the next node's id less `end`: negative, 0 at the next multiple of a hundred
-    end: u32,       // the node whose expression number is that multiple
-    nodes: *mut u8, // its record
-    lps: *mut u32,  // its place in LPSETS
-    up: V,          // UP in every byte
-    first: V,       // `joined(true)` and `joined(false)`
+    q: *const u8, // the line's window: HEAD bytes behind its begin
+    own: u32,     // the next node
+    // `Fast::steps`, so that a node's step stands at 8 times its id
+    steps: *const u8,
+    up: V,        // UP in every byte
+    first: V,     // `joined(true)` and `joined(false)`
     other: V,
     li: usize, // digits of the running number
 
     // `},"ie":N}\n{"app":{"arg":` as it ends at a window's begin, N the last expression's number (see `text_of`)
     text: V,
+    name_text: V, // the same for the lines with names, see `NameLines`
     bad: V,      // differences, all bytes count
     bad_text: V, // differences to `text`; the bytes in front of `},"ie":` do not count
-    ok: V,       // AND of the sums, see `joined`
     most: V,     // the binders' names: the largest number times 4, in the upper half
     sets: *mut Sets,
-    names: u32,
+    names: u32, // names of the file so far, times 4
     ex: *mut Exprs,
 }
 
@@ -213,45 +243,43 @@ impl Run {
     unsafe fn differ16(&mut self, p: *const u8, s: [u8; 16]) {
         self.bad = _mm256_or_si256(self.bad, _mm256_zextsi128_si256(_mm_xor_si128(load16(p), w(s))));
     }
-    /// `text` gets the number of the node at j.
+    /// `text` gets the number of the next node.
     #[inline(always)]
     unsafe fn count(&mut self) {
-        self.text = _mm256_add_epi8(self.text, *(COUNT.0.as_ptr() as *const V).offset(100 + (self.j >> 2)));
+        self.text = _mm256_add_epi8(self.text, *(self.steps.wrapping_add(self.own as usize * 8) as *const V));
     }
     #[inline(always)]
-    unsafe fn node(&self) -> *mut u8 {
-        self.nodes.offset(self.j * 8)
-    }
-    /// The id of the node at j.
-    #[inline(always)]
-    fn own(&self) -> u32 {
+    fn node(&self) -> *mut u8 {
         const { assert!(NU == 4) }
-        (self.end as isize + self.j) as u32
+        rec(self.own) as *mut u8
     }
     #[inline(always)]
     unsafe fn set_union(&mut self, x: usize, y: usize) {
         let (a, b) = (*(LPSETS.byte_add(x)), *(LPSETS.byte_add(y)));
-        let s = if a == b { a } else { (*self.sets).union(a, b) };
-        *self.lps.byte_offset(self.j) = s;
+        if a == 0 || b == 0 {
+            self.bad = _mm256_set1_epi8(-1)
+        }
+        *lps(self.own) = if a & b & 0x8000_0000 != 0 { a & b } else { (*self.sets).union_words(a, b) };
     }
 
     /// `app`, `lam` and `forallE` lines as long as they come: see `lke_read_lines` below. The answer: why it stopped,
-    /// and the two sets of `MISS`.
+    /// and the two words of `MISS` (the first << 32 | the second).
     #[inline(always)]
-    unsafe fn lines(&mut self, chain: bool) -> (u32, u32, u32) {
-        let (mut why, mut a, mut b) = (chain as u32, 0u32, 0u32);
+    unsafe fn lines(&mut self, chain: bool) -> (u32, u64) {
+        let (mut why, mut key) = (chain as u32, 0u64);
+        // the loop writes names and counts them, all it needs for that lies in `NAME_LINES` and `STATE`
         std::arch::asm!(
             "call {lines}",
             lines = sym lke_read_lines,
-            inout("eax") why, out("ecx") a, out("edx") b,
-            inout("rdi") self.q, inout("rsi") self.j,
-            in("r8") self.nodes, in("r9") self.lps, in("r10") self.li,
-            in("r11") NODES, in("r12") LPSETS, in("r14") CLASS, in("r15") (*self.sets).unions.as_ptr(),
+            inout("eax") why, out("ecx") _, out("rdx") key,
+            inout("rdi") self.q, inout("esi") self.own, inout("r8d") self.names, in("r9") self.steps, in("r10") self.li,
+            in("r11") NODES, inout("r12") LPSETS => _, out("r13") _, in("r14") CLASS, in("r15") crate::alike::HASH_AT,
             in("ymm8") self.other, in("ymm9") self.first, in("ymm10") self.up,
-            inout("ymm11") self.ok, inout("ymm12") self.most, inout("ymm13") self.bad_text, inout("ymm14") self.bad, inout("ymm15") self.text,
+            out("ymm11") _, inout("ymm12") self.most, inout("ymm13") self.bad_text, inout("ymm14") self.bad, inout("ymm15") self.text,
+            inout("ymm7") self.name_text,
             out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _, out("ymm6") _,
         );
-        (why, a, b)
+        (why, key)
     }
     /// `{"ie":I,"lam":{"binderInfo":"default","body":B,"name":N,"type":T}}`, KIND as in `KINDS`; 2: one of the two long
     /// ones.
@@ -272,7 +300,7 @@ impl Run {
         let b = at.add(22 + k + 9);
         self.binder::<LAM>(b, k);
         self.q = self.q.add(HEAD);
-        self.j += 4;
+        self.own += NU;
     }
     /// `{"forallE":{"binderInfo":"default","body":B,"name":N,"type":T},"ie":I}`.
     #[inline(always)]
@@ -291,76 +319,54 @@ impl Run {
         } // "strictImplicit" is left to the cursor
         self.binder::<PI>(b, k);
         self.q = self.q.add(self.li + 9 - 3 + HEAD);
-        self.j += 4;
+        self.own += NU;
     }
-    /// `{"const":{"name":N,"us":[L]},"ie":I}`. False: L is longer than what is remembered, or nothing defined; nothing
-    /// was done.
-    #[inline(always)]
-    unsafe fn constant(&mut self, k: &mut Kernel, t: &mut Tables, chain: &mut bool) -> bool {
-        const BEGIN: [u8; 16] = *b"}\n{\"const\":{\"nam";
+    /// `{"const":{"name":N,"us":[L]},"ie":I}` where the loop has not L at hand, or nothing with that name and as many
+    /// levels is declared. False: nothing was done.
+    #[cold]
+    #[inline(never)]
+    unsafe fn constant(&mut self, k: &mut Kernel, t: &mut Tables, chain: bool) -> bool {
         let mut c = Cur(self.q);
-        // BEGIN ends in front of these three
+        // CONST ends in front of these three
         if !c.is(b"e\":") {
             return false;
         }
         let Some(name) = c.num() else { return false };
-        if name >= self.names >> 2 || !c.is(b",\"us\":[") {
+        if name >= self.names >> 2 || !c.is(b",\"us\":") {
             return false;
         }
-        // the list's text up to the bracket
-        let x = load16(c.0);
-        let n = _tzcnt_u32(_mm_movemask_epi8(_mm_cmpeq_epi8(x, _mm_set1_epi8(b']' as i8))) as u32) as usize;
-        if n >= 16 {
-            return false;
+        let from = c.0;
+        let Some((us, len, set)) = k.level_list_of(&t.levels, &mut c) else { return false };
+        let lp = set != 0;
+        let word = k.facts.lp.encode(set, true);
+        // the record but for name, type and head
+        let r = Rec { b: us, tag: CONST, flags: F_OK | F_TD | if lp { F_LP } else { 0 }, work: lp as u8, ..Rec::default() };
+        let bytes = c.0 as usize - from as usize - 2;
+        if bytes < LISTS {
+            let (key, slot) = list_key(from.add(1), bytes);
+            *list_at(bytes, slot) = List { r, key, set: word, len, _pad: [0; 2] };
         }
-        let x = _mm_and_si128(
-            x,
-            _mm_cmpgt_epi8(_mm_set1_epi8(n as i8), _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)),
-        );
-        let key: [u64; 2] = std::mem::transmute(x);
-        let l = &mut t.fast.lists[_mm_crc32_u64(_mm_crc32_u64(0, key[0]), key[1]) as usize % LISTS];
-        if l.key != key || !l.known {
-            match k.level_list_of(&t.levels, c) {
-                None => return false,
-                Some((us, len, set)) => *l = List { key, us, len, set, known: true },
-            }
-        }
-        let l = *l;
-        if *chain {
-            self.chain(const { against(BEGIN) })
+        if chain {
+            self.chain(const { against(CONST_BEGIN) })
         } else {
-            self.differ16(self.q.sub(16), BEGIN)
+            self.differ16(self.q.sub(16), CONST_BEGIN)
         }
-        *chain = true;
         self.count();
-        let own = self.own();
-        let name = *t.names.get_unchecked(name as usize);
+        let own = self.own;
+        let name = *(LIST_AT as *const NameId).add(name as usize);
+        crate::info::early(name);
         let i = crate::info::inf(name);
-        let td = if i.kind == crate::info::K_NONE {
-            if k.facts.unknown == 0 {
-                k.facts.unknown = own
-            }
-            0
-        } else if l.len == i.nup {
-            i.ty
-        } else {
-            0
-        };
-        let lp = l.set != 0;
-        *(self.node() as *mut Rec) = Rec {
-            a: name,
-            b: l.us,
-            c: td,
-            head: own,
-            tag: CONST,
-            flags: F_OK | F_TD | if lp { F_LP } else { 0 },
-            work: lp as u8,
-            ..Rec::default()
-        };
-        *self.lps.byte_offset(self.j) = l.set;
+        if i.kind == crate::info::K_NONE && k.facts.unknown == 0 {
+            k.facts.unknown = own
+        }
+        let td = if i.kind != crate::info::K_NONE && len == i.nup { i.ty } else { 0 };
+        let flags = r.flags | i.hint & F_BIG; // not in the list's record: other constants have the same list
+        *(self.node() as *mut Rec) = Rec { a: name, c: td, head: own, flags, ..r };
+        *lps(own) = word;
         k.ex.enter(own);
-        self.q = c.0.add(n + 1 + self.li + 9 + HEAD);
-        self.j += 4;
+        crate::alike::hash_node(own);
+        self.q = c.0.add(self.li + 9 + HEAD);
+        self.own += NU;
         true
     }
     /// The rest of a binder's line from the number of the body at b on; k: length of the kind. Leaves q behind the
@@ -413,16 +419,17 @@ impl Run {
         // the record
         let (f, a) = (ty as usize, body as usize);
         let (pf, pa) = ((NODES as *const u8).add(f * 8), (NODES as *const u8).add(a * 8));
-        let own = self.own();
+        let own = self.own;
         let p = self.node();
         if *pa.add(29) & F_WIDE != 0 {
-            wide(&mut *(p as *mut Rec), &*(pf as *const Rec), &*(pa as *const Rec), TAG);
-            // a saturated body needs the exact binder calculation in the ordinary reader
-            if (*(pa as *const Rec)).range >= RANGE_MAX {
+            // The input has not been validated yet. Child indices can refer
+            // to this very slot. Read both before writing, even on failure.
+            let domain = (pf as *const Rec).read_unaligned();
+            let value = (pa as *const Rec).read_unaligned();
+            wide(&mut *(p as *mut Rec), &domain, &value, TAG);
+            // A forward reference or a saturated span needs the cursor.
+            if ty >= own || body >= own || value.range >= RANGE_MAX {
                 self.bad = _mm256_set1_epi8(-1)
-            }
-            if *pf.add(29) & *pa.add(29) & F_OK == 0 {
-                self.ok = _mm256_setzero_si256()
             }
         } else {
             // the type may be a node without td: of the first child, too, F_OK is asked, and moved to the place of F_TD
@@ -432,7 +439,6 @@ impl Run {
             let y = _mm256_srlv_epi64(y, _mm256_setr_epi64x(1, 0, 0, 0));
             let y = _mm256_subs_epu16(y, v(put([0; 32], 26, &[1])));
             let (or, max, sum) = (_mm256_or_si256(x, y), _mm256_max_epu16(x, y), _mm256_adds_epu8(x, y));
-            self.ok = _mm256_and_si256(self.ok, sum);
             let r = _mm256_blend_epi16::<0x80>(_mm256_blend_epi32::<0x40>(or, max), sum);
             let r = _mm256_adds_epu8(r, v(const { record(TAG, 0) }));
             _mm256_storeu_si256(p as *mut V, r);
@@ -443,25 +449,8 @@ impl Run {
         *(p.add(20) as *mut u32) = own;
         self.set_union(f, a);
         (*self.ex).enter(own);
+        crate::alike::hash_node(own);
         self.q = b.add(e + 3);
-    }
-    /// The next number is a multiple of a hundred. False: it has one digit more than the last one.
-    #[cold]
-    #[inline(never)]
-    fn hundred(end: u32) -> (V, usize) {
-        text_of(number_of(end) - 1)
-    }
-    #[inline(always)]
-    unsafe fn carry(&mut self) -> bool {
-        let (text, li) = Run::hundred(self.end);
-        let same = li == self.li;
-        (self.text, self.li) = (text, li);
-        self.j = -400;
-        self.end += id_of(100);
-        self.nodes = self.nodes.add(3200);
-        END.store(self.end, Relaxed);
-        self.lps = self.lps.add(100);
-        same
     }
 }
 /// What a line's begin has against the one of an `app`, in the place of `text` where that stands.
@@ -474,73 +463,113 @@ const fn against(begin: [u8; 16]) -> [u8; 32] {
     }
     o
 }
-/// What `text` gets in front of a line whose number ends with these two digits: one more in the last digit, or a carry
-/// into the last but one.
-static COUNT: Table<[[u8; 32]; 100]> = {
-    let (mut t, mut i) = ([[0; 32]; 100], 0);
-    while i < 100 {
-        t[i] = if i % 10 == 0 && i > 0 {
-            put([0; 32], 32 - HEAD - 4, &[1, 247])
-        } else {
-            put([0; 32], 32 - HEAD - 3, &[1])
-        };
-        i += 1;
-    }
-    Table(t)
-};
-/// `text` in front of the line of expression `next`, 100 or more: the number before it; for a multiple of a hundred the
-/// character before its last digit instead. And the number of digits of `next`.
-fn text_of(next: u32) -> (V, usize) {
+/// `text` with this number, and how many digits it has.
+fn text_of(next: u32) -> ([u8; 32], usize) {
     let mut t = put(put([0; 32], 32 - HEAD - 2, b"}\n"), 32 - HEAD, b"{\"app\":{\"arg\":");
-    let whole = next % 100 == 0;
-    let (mut n, mut at) = (if whole { next } else { next - 1 }, 32 - HEAD - 2);
+    let at = number_at(&mut t, next);
+    (put(t, at - 7, b"},\"ie\":"), 32 - HEAD - 2 - at)
+}
+/// The digits of n, the last one where `step` has it; where they begin.
+fn number_at(t: &mut [u8; 32], mut n: u32) -> usize {
+    let mut at = 32 - HEAD - 2;
     loop {
         at -= 1;
         t[at] = b'0' + (n % 10) as u8;
         n /= 10;
         if n == 0 {
-            break;
+            return at;
         }
     }
-    t = put(t, at - 7, b"},\"ie\":");
-    if whole {
-        t[32 - HEAD - 3] -= 1
-    }
-    (v(t), 32 - HEAD - 2 - at)
 }
+/// `{"in":N,"str":{"pre":` for the lines with names, and how many digits N has.
+fn name_text_of(next: u32) -> ([u8; 32], usize) {
+    let mut t = put([0; 32], 32 - HEAD - 2, STR);
+    let at = number_at(&mut t, next);
+    (put(t, at - 6, b"{\"in\":"), 32 - HEAD - 2 - at)
+}
+/// What `text` gets in front of the line with the number n: a 9 in each place where n has a zero at the end becomes 0,
+/// and the digit before them is one more.
+const fn step(mut n: u32) -> [u8; 32] {
+    let (mut t, mut at) = ([0; 32], 32 - HEAD - 3);
+    while n % 10 == 0 && at > 0 {
+        t[at] = 247;
+        at -= 1;
+        n /= 10
+    }
+    t[at] = 1;
+    t
+}
+/// By digits of the running number: the bytes of `text` that count, from `},"ie":` on.
+static FROM: [[u8; 32]; 10] = {
+    let (mut t, mut li) = ([[0; 32]; 10], 1);
+    while li < 10 {
+        let mut i = 9 - li;
+        while i < 32 {
+            t[li][i] = 255;
+            i += 1
+        }
+        li += 1;
+    }
+    t
+};
+/// So many numbers from `Count::base` on have their `step` at hand, and a run reads no more lines: so no line asks
+/// whether it is the last one. Enough for all lines of a window, wherever in the first `ROUND` it begins; the tiny
+/// build has to stop within its windows (`Kernel::read_fast`).
+const STEPS: usize = if cfg!(tiny) { 1100 } else { crate::read_window::SIZE / SHORT_NAME + 1 + ROUND };
+/// `base` is a multiple of this: only the steps of its multiples change with it.
+const ROUND: usize = 1000;
+/// A template line has at least so many bytes besides the digits of its own number: `{"app":{"arg":1,"fn":1},"ie":}` and
+/// the newline.
+const SHORT: usize = 31;
+/// The same for a line with a name, also one the loop takes for one.
+pub const SHORT_NAME: usize = 26;
+
 /// A binder whose body has loose variables beyond the mask.
 #[cold]
 #[inline(never)]
 fn wide(to: &mut Rec, f: &Rec, x: &Rec, tag: u8) {
     let under = x.mask >> 1 | if x.range > 64 { 1 << 63 } else { 0 };
     let range = f.range.max(x.range.saturating_sub(1));
-    let flags = (f.flags | x.flags) & (F_LP | F_WIDE | F_CELL);
+    let flags = (f.flags | x.flags) & F_JOIN;
     let work = if range == 0 && flags & F_LP == 0 { 0 } else { f.work.saturating_add(x.work).saturating_add(1) };
     *to = Rec { mask: f.mask | under, range, flags: flags | F_OK | F_TD, work, tag, ..Rec::default() };
 }
 
 // ------------------------------------------------------------------------------------------ the loop for `app`, `lam`
 // and `forallE`
-/// Why it stopped: a class of the next line that has no handler here, or one of these. + 256: the last line's number
-/// and end are owed.
+/// Why it stopped: a class of the next line that has no handler here, or one of these.
 // a binder with a wide body, or numbers that no handler fits: the line is to be read as if nothing had been done
-const AGAIN: u32 = 253;
-const CARRY: u32 = 254; // j is 0
+const AGAIN: u32 = 0xFFFD;
+// a line with a name that the loop leaves to the cursor; nothing was done
+const NAME: u32 = 0xFFFE;
+// the union of the two sets is not at hand: the next node has its record, but no set, and is not in the table
+const MISS: u32 = 0xFFFF;
+/// Added to these: the last line's number and end are owed.
+const CHAIN: u32 = 1 << 16;
 
-// the union of the two sets is not at hand: the last node still lacks its set, and j is not counted
-const MISS: u32 = 255;
-
-/// For the assembler loop: the node at j = 0, and the slots of the table of the file's nodes, less one. One thread
-/// reads.
-static END: AtomicU32 = AtomicU32::new(0);
+/// For the assembler loop: the slots of the table of the file's nodes, less one. One thread reads.
 static MASK: AtomicU32 = AtomicU32::new(0);
+/// Where `Sets::unions` lies.
+static mut UNIONS_AT: *const crate::facts::Union = std::ptr::null();
 
 static LOW: Table<[[u8; 32]; 81]> = Table(windows(0));
 static SPAN: Table<[[u8; 32]; 81]> = Table(windows(1));
-static ENDS: Table<[[u8; 16]; 81]> = {
-    let (mut t, mut i) = ([[0; 16]; 81], 0);
+/// 32 bytes: fn's and arg's digit counts, then the upper lane for the constant in `ymm10` (UP = 0x46): bytes 16..23
+/// give 0 (0x46 - 255 saturates), bytes 24..31 give 00016384 with the last digit + 1, so the chain makes 4 * 16385 =
+/// APP | 1 << 16 in dword 7 (`LKE_APP`).
+static ENDS: Table<[[u8; 32]; 81]> = {
+    let (mut t, mut i) = ([[0u8; 32]; 81], 0);
+    let want = [0u8, 0, 0, 1, 6, 3, 8, 5];
     while i < 81 {
-        t[i] = two(digits(i % 9 + 1), digits(i / 9 + 1));
+        let (a, b) = (digits(i % 9 + 1), digits(i / 9 + 1));
+        let mut k = 0;
+        while k < 8 {
+            t[i][k] = a[k];
+            t[i][8 + k] = b[k];
+            t[i][16 + k] = 255;
+            t[i][24 + k] = 0x46 - want[k];
+            k += 1;
+        }
         i += 1
     }
     Table(t)
@@ -616,9 +645,9 @@ const fn half(x: &[u8; 32], n: usize) -> [u8; 16] {
     b
 }
 /// By digits of a body's and a name's number: the smallest bytes and the spans of `B,"name":N,"type":`, as in `window`.
-static BODIES: Table<[[[u8; 32]; 2]; 56]> = {
-    let (mut t, mut k) = ([[[0; 32]; 2]; 56], 0);
-    while k < 56 {
+static BODIES: Table<[[[u8; 32]; 2]; BODY]> = {
+    let (mut t, mut k) = ([[[0; 32]; 2]; BODY], 0);
+    while k < BODY {
         let (b, n) = (k / 7 + 1, k % 7 + 1);
         let c = put(put([0u8; 32], b, b",\"name\":"), b + 8 + n, b",\"type\":");
         let mut i = 0;
@@ -641,13 +670,14 @@ static BODIES: Table<[[[u8; 32]; 2]; 56]> = {
     Table(t)
 };
 /// By digits of a type's number, for `forallE` and then for `lam`: the smallest bytes and the spans of the number and
-/// what must follow. A number of 0 or more than 8 digits is asked for what its count excludes. (After a `forallE` the
+/// what must follow. A number of 0 or more than MOST digits is asked for what its count excludes. (After a `forallE` the
 /// rest is compared with `text`.)
-static TYPES: Table<[[[u8; 16]; 2]; 66]> = {
+static TYPES: Table<[[[[u8; 16]; 2]; 66]; 2]> = Table([types::<8>(), types::<9>()]);
+const fn types<const MOST: usize>() -> [[[u8; 16]; 2]; 66] {
     let (mut t, mut k) = ([[[0; 16], [255; 16]]; 66], 0);
     while k < 66 {
         let (n, lam) = (k % 33, k >= 33);
-        if n == 0 || n > 8 {
+        if n == 0 || n > MOST {
             (t[k][0][0], t[k][1][0]) = if n == 0 { (b'0' + UP, 9) } else { (b'}'.wrapping_add(UP), 0) };
         } else {
             let mut i = 0;
@@ -663,13 +693,13 @@ static TYPES: Table<[[[u8; 16]; 2]; 66]> = {
         }
         k += 1;
     }
-    Table(t)
-};
+    t
+}
 /// `digits` of type, body and name: by digits of body and name (320 bytes a step), then of the type (32 bytes a step;
 /// past 9 anything will do).
-static THREE: Table<[[u8; 32]; 56 * 10 + 33]> = {
-    let (mut t, mut k) = ([[255; 32]; 56 * 10 + 33], 0);
-    while k < 560 {
+static THREE: Table<[[u8; 32]; BODY * 10 + 33]> = {
+    let (mut t, mut k) = ([[255; 32]; BODY * 10 + 33], 0);
+    while k < BODY * 10 {
         let (i, n) = (k / 10, k % 10);
         let mut name = digits(i % 7 + 1);
         name[7] = b'0';
@@ -678,6 +708,155 @@ static THREE: Table<[[u8; 32]; 56 * 10 + 33]> = {
     }
     Table(t)
 };
+/// The first of a type's nine digits, by their number: '0' in the bytes 0 and 8, where that counts. And of a body's.
+static LEAD9: Table<[[u8; 32]; 34]> = {
+    let mut t = [[255; 32]; 34];
+    t[9] = put(put(t[9], 0, b"0"), 8, b"0");
+    t[33] = put(put(t[33], 4, b"0"), 12, b"0");
+    Table(t)
+};
+/// `plain` by number of digits; what is no number is refused elsewhere.
+static PLAIN: Table<[[u8; 32]; 33]> = {
+    let (mut t, mut n) = ([[255; 32]; 33], 1);
+    while n < 33 {
+        t[n] = put(t[n], 0, &plain(n));
+        n += 1
+    }
+    Table(t)
+};
+/// The smallest bytes and the spans of a number of n digits with `then` behind it. Where the first letter behind a
+/// number stands says how long it is, so n may be anything: 0 or more than `most` digits are asked for what they are not.
+const fn numeral<const W: usize>(n: usize, most: usize, then: &[u8]) -> ([u8; W], [u8; W]) {
+    let (mut low, mut span) = ([0; W], [255; W]);
+    if n > most {
+        (low[0], span[0]) = (b'}'.wrapping_add(UP), 0);
+        return (low, span);
+    }
+    let mut i = 0;
+    while i < n + then.len() {
+        (low[i], span[i]) = if i >= n {
+            (then[i - n].wrapping_add(UP), 0)
+        } else if i == 0 && n > 1 {
+            (b'1' + UP, 8)
+        } else {
+            (b'0' + UP, 9)
+        };
+        i += 1
+    }
+    (low, span)
+}
+/// What refuses every line: the letter at `at` is to be a digit.
+const fn no<const W: usize>(at: usize) -> ([u8; W], [u8; W]) {
+    let (mut low, mut span) = ([0; W], [255; W]);
+    (low[at], span[at]) = (b'0' + UP, 9);
+    (low, span)
+}
+/// By where the first letter stands in `P,"str":"`: smallest bytes, spans, `plain`.
+static PRES: Table<[[[u8; 16]; 4]; 33]> = {
+    let (mut t, mut k) = ([[[0; 16]; 4]; 33], 0);
+    while k < 33 {
+        let (low, span) = if k < 3 { no(k) } else { numeral(k - 2, 7, b",\"str\":\"") };
+        t[k] = [low, span, two(plain(if k < 3 { 0 } else { k - 2 }), [255; 8]), [0; 16]];
+        k += 1
+    }
+    Table(t)
+};
+/// By where the first letter stands in `I,"pre":`: smallest bytes and spans.
+static NUMS: Table<[[[u8; 32]; 2]; 33]> = {
+    let (mut t, mut k) = ([[[0; 32]; 2]; 33], 0);
+    while k < 33 {
+        let (low, span) = if k < 3 { no(k) } else { numeral(k - 2, 25, b",\"pre\":") };
+        t[k] = [low, span];
+        k += 1
+    }
+    Table(t)
+};
+/// By digits of the name and bytes of the list: `e":N,"us":[L]`. Of L nothing is asked here, it is compared with a list
+/// that was read.
+static CONSTS: Table<[[[u8; 32]; 2]; 7 * LISTS]> = {
+    let (mut t, mut k) = ([[[0; 32], [255; 32]]; 7 * LISTS], 0);
+    while k < 7 * LISTS {
+        let (n, l) = (k / LISTS + 1, k % LISTS);
+        let c = put(put(put([0; 32], 0, b"e\":"), 3 + n, b",\"us\":["), 10 + n + l, b"]");
+        let mut i = 0;
+        while i < 32 {
+            if c[i] != 0 {
+                (t[k][0][i], t[k][1][i]) = (c[i].wrapping_add(UP), 0)
+            } else if i < 3 + n {
+                (t[k][0][i], t[k][1][i]) = if i == 3 && n > 1 { (b'1' + UP, 8) } else { (b'0' + UP, 9) }
+            }
+            i += 1
+        }
+        k += 1
+    }
+    Table(t)
+};
+const CONST_BEGIN: [u8; 16] = *b"}\n{\"const\":{\"nam";
+/// What it has against an `app`, and itself.
+static AGAINST_CONST: Table<([u8; 32], [u8; 16])> = Table((against(CONST_BEGIN), CONST_BEGIN));
+
+/// Lists of levels by their text, by the number of its bytes: 512 slots each.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct List {
+    r: Rec, // of a constant with this list, without name, type and head
+    key: [u64; 2], // `list_key`
+    set: u32, // its parameters, as `lpset`
+    len: u32,
+    _pad: [u32; 2],
+}
+const LIST_SLOTS: usize = if cfg!(tiny) { 2 } else { 512 };
+struct Lists(std::cell::UnsafeCell<[[List; LIST_SLOTS]; LISTS]>);
+unsafe impl Sync for Lists {}
+static LIST_TABLE: Lists = {
+    // a letter is in no list: the loop's pattern has none there
+    const NO: u64 = u64::from_le_bytes(*b"no list!");
+    let r = Rec { mask: 0, a: 0, b: 0, c: 0, head: 0, cell: 0, range: 0, tag: 0, flags: 0, nargs: 0, work: 0 };
+    Lists(std::cell::UnsafeCell::new([[List { r, key: [NO; 2], set: 0, len: 0, _pad: [0; 2] }; LIST_SLOTS]; LISTS]))
+};
+const MIX: u64 = 0x3C6E_F35F;
+/// All bytes of a list's text of n bytes, its last ones in the upper bytes of a word (of the second word, too, if it has
+/// more than eight); and its slot. The loop has the same function.
+unsafe fn list_key(p: *const u8, n: usize) -> ([u64; 2], usize) {
+    let word = |i: usize| (p.add(i) as *const u64).read_unaligned();
+    let slot = |h: u64| (h >> (64 - LIST_SLOTS.trailing_zeros())) as usize;
+    match n {
+        0 => ([0; 2], 0),
+        1..=8 => {
+            let a = word(0) << (8 * (8 - n));
+            ([a, 0], slot(a.wrapping_mul(MIX)))
+        }
+        _ => {
+            let (a, b) = (word(0), word(n - 8));
+            ([a, b], slot(a.wrapping_mul(MIX).wrapping_add(b).wrapping_mul(MIX)))
+        }
+    }
+}
+unsafe fn list_at(bytes: usize, slot: usize) -> *mut List {
+    &mut (*LIST_TABLE.0.get())[bytes][slot]
+}
+/// What the loop wants to know about lines with names; one thread reads.
+#[repr(C, align(32))]
+struct NameLines {
+    from: [u8; 32],     // the bytes of `name_text_of` that count
+    from_num: [u8; 32], // the same before `NUM`
+    digits: u64,        // of the running number
+    steps: *const u8,   // `Steps` for the running number, moved so that a number's step stands at 32 times it
+}
+struct SharedLines(std::cell::UnsafeCell<NameLines>);
+unsafe impl Sync for SharedLines {}
+static NAME_LINES: SharedLines =
+    SharedLines(std::cell::UnsafeCell::new(NameLines { from: [0; 32], from_num: [0; 32], digits: 0, steps: std::ptr::null() }));
+/// The bytes that end a text: control characters, `"`, a backslash, and all above 127, which the cursor looks at.
+static ENDS_TEXT: Table<[u8; 16]> = Table(put([0; 16], 0, &[1, 0x1F, b'"', b'"', b'\\', b'\\', 0x80, 0xFF]));
+static NUM_LINE: Table<[u8; 32]> = Table({
+    let (mut x, mut i) = ([0; 32], 0);
+    while i < NUM.len() {
+        x[16 + i] = STR[i] ^ NUM[i];
+        i += 1
+    }
+    x
+});
 const fn words(w: [u16; 8]) -> [u8; 16] {
     let (mut b, mut i) = ([0; 16], 0);
     while i < 8 {
@@ -694,94 +873,167 @@ extern "C" {
 // One handler for each pair of digit counts, 41 instructions each with the jump to the next (counted here, not by the
 // machine). The compiler made 80 of the same steps: it moves what 81 branches have in common to one place, and pays
 // with registers.
-//   rdi q   rsi j   r8 nodes   r9 lps   r10 li   r11 NODES   r12 LPSETS   r14 CLASS   r15 unions
-//   ymm8 other   ymm9 first   ymm10 up   ymm11 ok   ymm13 bad_text   ymm14 bad   ymm15 text
+//   rdi q   ebx the next node   r8d names of the file, times 4   r9 steps   r10 li   r11 NODES   r12 LPSETS   r13 scratch   r14 CLASS
+//   r15 the hashes of copies (`alike::hash_of`)   rbp FTAB   ymm7 name_text   rax 0 (for `cmpxchg`), rsi scratch (32 times li in `LKE_LAM`)
+//   ymm8 other   ymm9 first   ymm10 up   ymm13 bad_text   ymm14 bad   ymm15 text
 std::arch::global_asm!(
     ".macro LKE_NEXT table",
     "  vpaddb ymm0, ymm10, [rdi]", // the pattern of the next window
-    "  vpmovmskb eax, ymm0",
-    "  movzx eax, byte ptr [r14 + rax]",
-    "  jmp qword ptr [\\table + rax*8]",
+    "  vpmovmskb edx, ymm0",
+    "  pext edx, edx, dword ptr [{CLASS_BITS}]",
+    "  movzx edx, word ptr [r14 + rdx*2]",
+    "  jmp qword ptr [\\table + rdx*8]",
     ".endm",
-    // the sets of parameters of the children stand at rcx and rdx; the end of a line
-    ".macro LKE_SETS a, b, state",
-    "  mov eax, [r12 + \\a]",
-    "  cmp eax, [r12 + \\b]",
-    "  jne .Llke_sets_\\state",
-    "  LKE_DONE eax, \\state",
+    // the end of a line: the words of the two children, a in rsi and b in rcx; the node enters the table, see
+    // `Exprs::enter`. Both plain: their AND is the complement of the union of their sets, and the node is plain too
+    // (there, with td). Else `rare`, once for all handlers, ending with the same steps. rax is 0 here: `cmpxchg`
+    // tests the slot and fills it in one instruction
+    ".macro LKE_SETS tag, state",
+    "  mov edx, [r12 + rsi]",
+    "  and edx, [r12 + rcx]",
+    "  jns .Llke_sets_\\state",
+    "  mov [r12 + rbx], edx",
+    // rcx is b here: the seed of the hash (`heap::hash`), no tag needed
+    "  LKE_ENTER \\state",
     ".endm",
-    ".macro LKE_DONE set, state",
-    "  mov [r9 + rsi], \\set",
-    "  add ebx, 4",
-    "  add rsi, 4",
-    "  jz .Llke_carry_\\state",
-    "  LKE_NEXT .Llke_\\state\\()_t",
-    ".endm",
-    // the node enters the table, see `Exprs::enter`
-    ".macro LKE_ENTER tag",
-    "  mov edx, \\tag",
-    "  crc32 rdx, qword ptr [r8 + rsi*8 + 8]",
-    "  and edx, dword ptr [{MASK}]",
-    "  cmp dword ptr [rbp + rdx*4], 0",
-    "  jne 4f",
-    "  mov [rbp + rdx*4], ebx",
-    "3:",
-    ".pushsection .text.lke_read_lines_far,\"ax\",@progbits",
-    "4:",
-    "  call .Llke_taken",
-    // The pair is still in xmm2. Binders use body first, applications use function first.
-    ".if \\tag == {APP}",
-    "  vmovd eax, xmm2",
-    "  vpextrd ecx, xmm2, 1",
-    ".else",
-    "  vmovd ecx, xmm2",
-    "  vpextrd eax, xmm2, 1",
+    ".macro LKE_ENTER state, constant=0",
+    "  crc32 rcx, qword ptr [r11 + rbx*8 + 8]",
+    ".if \\constant", // the place in the table is a hash of its name and levels: this one, too
+    "  mov [r15 + rbx], ecx",
     ".endif",
-    "  jmp 3b",
-    ".popsection",
+    "  and ecx, dword ptr [{MASK}]",
+    "  cmpxchg dword ptr [rbp + rcx*4], ebx",
+    "  jne .Llke_taken_\\state",
+    "  LKE_DONE \\state",
+    ".endm",
+    // After committing to a node, classify the next window in parallel with
+    // this node's dependent reads. Keep ymm0 and r13 live through LKE_RARE,
+    // including occupied slots. MISS discards both and returns to Rust.
+    ".macro LKE_LOOK",
+    "  vpaddb ymm0, ymm10, [rdi]",
+    "  vpmovmskb r13d, ymm0",
+    "  pext r13d, r13d, dword ptr [{CLASS_BITS}]",
+    "  movzx r13d, word ptr [r14 + r13*2]",
+    ".endm",
+    ".macro LKE_DONE state",
+    "  add ebx, 4",
+    "  jmp qword ptr [.Llke_\\state\\()_t + r13*8]",
     ".endm",
     ".macro LKE_LEAVE",
+    "  mov esi, ebx",
     "  pop rbp",
     "  pop rbx",
     "  ret",
     ".endm",
-    ".macro LKE_UNION state",
-    ".Llke_sets_\\state:", // two different sets
-    "  mov ecx, [r12 + rcx]", // both LKE_SETS sites pass rcx as the second id
-    "  test eax, eax",
-    "  jz 7f",
-    "  test ecx, ecx",
-    "  jz 8f",
-    "  mov edx, eax",
-    "  shl rdx, 32",
-    "  or rdx, rcx",
-    "  xor eax, eax",
+    // the hash by which copies of a node are looked for, from those of the children, a in rsi and b in rcx: `alike::hash_of`
+    ".macro LKE_HASH mix",
+    "  imul edx, [r15 + rsi], \\mix",
+    "  crc32 edx, dword ptr [r15 + rcx]",
+    "  mov [r15 + rbx], edx",
+    ".endm",
+    ".macro LKE_RARE state",
+    ".Llke_sets_\\state:", // not both plain: the two words decide (edx: their AND)
+    // Keep b in rcx for LKE_ENTER. Both loads zero-extend. If both
+    // have td and x == y or either word is -1, x & y already equals the
+    // selected word (x, y or x respectively). Without td use the full key.
+    "  mov eax, [r12 + rsi]",
+    "  mov esi, [r12 + rcx]",
+    "  test edx, 0x40000000",
+    "  jz 6f",
+    "  cmp esi, eax",
+    "  je 7f",
+    "  cmp esi, -1",
+    "  je 7f",
+    "  cmp eax, -1",
+    "  je 7f",
+    "6:",
+    "  shl rax, 32", // zero CRC32 seed
+    "  lea rdx, [rax + rsi]",
     "  crc32 rax, rdx",
     "  and eax, {UNIONS} - 1",
     "  shl eax, 4",
-    "  cmp rdx, [r15 + rax]",
-    "  jne 9f",
-    "  mov eax, [r15 + rax + 8]",
-    "8:",
-    "  LKE_DONE eax, \\state",
+    "  add rax, [{UNIONS_AT}]",
+    "  cmp rdx, [rax]",
+    "  jne 8f",
+    "  mov edx, [rax + 8]",
     "7:",
-    "  LKE_DONE ecx, \\state",
-    "9:",
-    "  mov ecx, edx",
-    "  shr rdx, 32",
-    "  xchg ecx, edx",
-    "  mov eax, {MISS}",
-    "  jmp .Llke_leave_\\state",
-    ".Llke_carry_\\state:",
-    "  mov eax, {CARRY}",
+    "  mov [r12 + rbx], edx",
+    "  xor eax, eax",
+    "  LKE_ENTER \\state",
+    "8:",
+    "  mov eax, {MISS}", // rdx is the key of the two words
     ".Llke_leave_\\state:",
     ".ifc \\state, chain",
-    "  add eax, 256",
+    "  add eax, {CHAIN}",
     ".endif",
     "  LKE_LEAVE",
+    // the slot rcx has a node already: the next free one, unless one on the way says the same as this node. Then the
+    // file repeats itself; the run counts as wrong, and the cursor finds the same (`Exprs::enter`)
+    ".Llke_taken_\\state:", // eax: the node the slot had; ecx: the slot
+    "  mov rdx, [r11 + rbx*8 + 8]",
+    "2:",
+    "  cmp rdx, [r11 + rax*8 + 8]",
+    "  je 5f",
+    "3:",
+    // FTAB has a power of two slots, at least 2^16. No wrap within
+    // a 256-slot block. At its edge probe one slot using the real mask.
+    // Every occupied slot still gets the full pair and tag comparison.
+    "  cmp cl, 251",
+    "  ja 4f",
+    "  xor eax, eax",
+    "  cmpxchg dword ptr [rbp + rcx*4 + 4], ebx",
+    "  je 1f",
+    "  cmp rdx, [r11 + rax*8 + 8]",
+    "  je .Llke_tag_\\state\\()_1",
+    "  xor eax, eax",
+    "  cmpxchg dword ptr [rbp + rcx*4 + 8], ebx",
+    "  je 1f",
+    "  cmp rdx, [r11 + rax*8 + 8]",
+    "  je .Llke_tag_\\state\\()_2",
+    "  xor eax, eax",
+    "  cmpxchg dword ptr [rbp + rcx*4 + 12], ebx",
+    "  je 1f",
+    "  cmp rdx, [r11 + rax*8 + 8]",
+    "  je .Llke_tag_\\state\\()_3",
+    "  xor eax, eax",
+    "  cmpxchg dword ptr [rbp + rcx*4 + 16], ebx",
+    "  je 1f",
+    "  cmp rdx, [r11 + rax*8 + 8]",
+    "  je .Llke_tag_\\state\\()_4",
+    "  add ecx, 4",
+    "  jmp 3b",
+    "4:",
+    "  inc ecx",
+    "  and ecx, dword ptr [{MASK}]",
+    "  xor eax, eax",
+    "  cmpxchg dword ptr [rbp + rcx*4], ebx",
+    "  jne 2b",
+    "1:",
+    "  LKE_DONE \\state",
+    ".Llke_tag_\\state\\()_1:",
+    "  add ecx, 1",
+    "  jmp 5f",
+    ".Llke_tag_\\state\\()_2:",
+    "  add ecx, 2",
+    "  jmp 5f",
+    ".Llke_tag_\\state\\()_3:",
+    "  add ecx, 3",
+    "  jmp 5f",
+    ".Llke_tag_\\state\\()_4:",
+    "  add ecx, 4",
+    "  jmp 5f",
+    "5:",
+    "  movzx eax, byte ptr [r11 + rax*8 + 28]",
+    "  cmp al, [r11 + rbx*8 + 28]",
+    "  jne 3b",
+    ".if {TWINS} == 0",
+    "  vpcmpeqd ymm14, ymm14, ymm14",
+    ".endif",
+    "  xor eax, eax",
+    "  LKE_DONE \\state",
     ".endm",
-    // a binder's line up to the kind; rax is where the body's number begins; n: length of the kind
-    ".macro LKE_PI n, state",
+    // a binder's line up to the kind; rsi is where the body's number begins; n: length of the kind
+    ".macro LKE_PI n, state, nine",
     ".ifc \\state, chain",
     "  vpxor ymm1, ymm15, [rdi - 32]", // the last line's number and end, this line's begin
     "  vpxor ymm1, ymm1, [{K} + 128]",
@@ -791,100 +1043,115 @@ std::arch::global_asm!(
     "  vpxor xmm1, xmm1, [{K} + 160]",
     "  vpor ymm14, ymm14, ymm1",
     ".endif",
-    "  vpaddb ymm15, ymm15, [{COUNT} + 3200 + rsi*8]",
+    "  vpaddb ymm15, ymm15, [r9 + rbx*8]",
     ".if \\n == 12",
     "  vmovdqa xmm1, [{K} + 176]",
     "  vpxor xmm1, xmm1, [rdi]",
     "  vpor ymm14, ymm14, ymm1",
     ".endif",
-    "  lea rax, [rdi + 21 + \\n]",
-    "  LKE_KIND \\n, pi",
+    "  lea rsi, [rdi + 21 + \\n]",
+    "  LKE_KIND \\n, pi\\nine",
     ".endm",
-    ".macro LKE_LAM n, state",
+    ".macro LKE_LAM n, state, nine",
     ".if \\n == 12", // `instImplicit` has a handler, `strictImplicit` looks the same up to here
-    "  mov eax, {LAM0} + 2",
     "  cmp byte ptr [rdi + r10 + 14], 115",
-    "  je .Llke_leave_\\state",
+    "  jne 9f",
+    ".ifb \\nine",
+    "  mov eax, {LAM0} + 2",
+    ".else",
+    "  mov eax, {LAM0} + {NINE} + 2",
+    ".endif",
+    "  jmp .Llke_leave_\\state", // it says whether the last line still owes its number and end
+    "9:",
     ".endif",
     ".ifc \\state, chain",
     "  vpxor ymm1, ymm15, [rdi - 32]", // the last line's number and end
     "  vpand ymm1, ymm1, [{K} + 192]",
     "  vpor ymm13, ymm13, ymm1",
     ".endif",
-    "  vpaddb ymm15, ymm15, [{COUNT} + 3200 + rsi*8]",
-    "  mov eax, r10d",
-    "  shl eax, 5",
+    "  vpaddb ymm15, ymm15, [r9 + rbx*8]",
+    "  imul esi, r10d, 32",
     "  vpxor ymm1, ymm15, [rdi + r10 - 24]", // this line's number, see `Run::lam`
-    "  vpxor ymm1, ymm1, [{LAM_TEXT} + rax]",
-    "  vpand ymm1, ymm1, [{LAM_MASK} + rax]",
+    "  vpxor ymm1, ymm1, [{LAM_TEXT} + rsi]",
+    "  vpand ymm1, ymm1, [{LAM_MASK} + rsi]",
     "  vpor ymm14, ymm14, ymm1",
-    "  lea rax, [rdi + r10 + 23 + \\n]",
-    "  LKE_KIND \\n, lam",
+    "  lea rsi, [rdi + r10 + 23 + \\n]",
+    "  LKE_KIND \\n, lam\\nine",
     ".endm",
     ".macro LKE_KIND n, tag",
     "  vmovdqa ymm1, [{KIND_TEXT} + 32*\\n]",
-    "  vpxor ymm1, ymm1, [rax - 32]",
+    "  vpxor ymm1, ymm1, [rsi - 32]",
     "  vpor ymm14, ymm14, ymm1",
-    "  vpaddb ymm0, ymm10, [rax]", // the pattern from the body on
+    "  vpaddb ymm0, ymm10, [rsi]", // the pattern from the body on
     "  vpmovmskb edx, ymm0",
-    "  movzx edx, byte ptr [r14 + rdx]",
+    "  pext edx, edx, dword ptr [{CLASS_BITS}]",
+    "  movzx edx, word ptr [r14 + rdx*2]",
     "  jmp qword ptr [.Llke_\\tag\\()_t + rdx*8]",
     ".endm",
     // the body's number has b digits, the name's n
-    ".macro LKE_BODY b, n, i, tag, state",
+    ".macro LKE_BODY b, n, i, tag, state, nine",
     "  vpsubb ymm0, ymm0, [{BODIES} + 64*\\i]", // `B,"name":N,"type":`
     "  vpsubusb ymm0, ymm0, [{BODIES} + 64*\\i + 32]",
     "  vpor ymm14, ymm14, ymm0",
-    "  vpaddb xmm1, xmm10, [rax + \\b + \\n + 16]", // the type's number, and how many digits it has
+    "  vpaddb xmm1, xmm10, [rsi + \\b + \\n + 16]", // the type's number, and how many digits it has
     "  vpmovmskb edx, xmm1",
     "  tzcnt edx, edx",
-    "  mov ecx, edx",
-    "  shl ecx, 5",
+    "  imul ecx, edx, 32",
     "  vpsubb xmm1, xmm1, [{TYPES} + \\tag\\()_at + rcx]",
     "  vpsubusb xmm1, xmm1, [{TYPES} + \\tag\\()_at + rcx + 16]",
     "  vpor ymm14, ymm14, ymm1",
-    "  vmovq xmm2, qword ptr [rax + rdx + \\b + \\n + 16 - 8]", // type, body; name
-    "  vmovhps xmm2, xmm2, qword ptr [rax + \\b - 8]",
-    "  vmovq xmm3, qword ptr [rax + \\b + \\n]",
+    "  vmovq xmm2, qword ptr [rsi + rdx + \\b + \\n + 16 - 8]", // type, body; name
+    "  vmovhps xmm2, xmm2, qword ptr [rsi + \\b - 8]",
+    "  vmovq xmm3, qword ptr [rsi + \\b + \\n]",
     "  vinserti128 ymm2, ymm2, xmm3, 1",
     "  vpsubusb ymm2, ymm2, [{THREE} + 320*\\i + rcx]",
     "  vpmaddubsw ymm2, ymm2, [{K} + 224]",
     "  vpmaddwd ymm2, ymm2, [{K} + 256]",
     "  vpackusdw ymm2, ymm2, ymm2",
     "  vpmaddwd ymm2, ymm2, [{K} + 288]",
-    "  vpmaxud ymm12, ymm12, ymm2",
-    "  lea rax, [rax + rdx + \\b + \\n + 16 + \\tag\\()_end]",
-    "  vmovd ecx, xmm2",
-    "  vpextrd edx, xmm2, 1",
-    "  test byte ptr [r11 + rdx*8 + 29], {F_WIDE}",
-    "  jnz .Llke_again",
-    ".ifc \\tag, pi",
-    "  lea rdi, [rax + r10]",
-    ".else",
-    "  mov rdi, rax",
+    ".ifnb \\nine", // the first of nine digits, of the type and of the body
+    "  vpbroadcastb xmm1, byte ptr [rsi + \\b + \\n + 16]",
+    "  vpsubusb xmm1, xmm1, [{LEAD9} + rcx]",
+    ".if \\b == 9",
+    "  vpbroadcastb xmm3, byte ptr [rsi]",
+    "  vpsubusb xmm3, xmm3, [{LEAD9} + 33*32]",
+    "  vpor xmm1, xmm1, xmm3",
     ".endif",
-    "  vpand ymm3, ymm8, [r11 + rcx*8]", // the two records, see `Run::binder`
-    "  vpand ymm4, ymm8, [r11 + rdx*8]",
+    "  vpmulld xmm1, xmm1, [{K} + 112]",
+    "  vpaddd ymm2, ymm2, ymm1",
+    ".endif",
+    "  vpmaxud ymm12, ymm12, ymm2",
+    "  lea rdx, [rsi + rdx + \\b + \\n + 16 + \\tag\\()_end]",
+    "  vmovd esi, xmm2",
+    "  vpextrd ecx, xmm2, 1",
+    "  test byte ptr [r11 + rcx*8 + 29], {F_WIDE}",
+    "  jnz .Llke_again",
+    ".ifc \\state, chain", // `forallE`
+    "  lea rdi, [rdx + r10]",
+    ".else",
+    "  mov rdi, rdx",
+    ".endif",
+    "  LKE_LOOK",
+    "  vpand ymm3, ymm8, [r11 + rsi*8]", // the two records, see `Run::binder`
+    "  vpand ymm4, ymm8, [r11 + rcx*8]",
     "  vpsubusb ymm3, ymm3, [{K} + 320]",
     "  vpsrlvq ymm4, ymm4, [{K} + 352]",
     "  vpsubusw ymm4, ymm4, [{K} + 384]",
     "  vpor ymm5, ymm3, ymm4",
     "  vpmaxuw ymm6, ymm3, ymm4",
     "  vpaddusb ymm3, ymm3, ymm4",
-    "  vpand ymm11, ymm11, ymm3",
     "  vpblendd ymm5, ymm5, ymm6, 0x40",
     "  vpblendw ymm5, ymm5, ymm3, 0x80",
     "  vpaddusb ymm5, ymm5, [{K} + \\tag\\()_record]",
     "  vpblendd ymm5, ymm5, ymm2, 0x0C",
-    "  vmovdqa [r8 + rsi*8], ymm5",
-    "  mov [r8 + rsi*8 + 20], ebx",
-    "  test dword ptr [r8 + rsi*8 + 26], 0x100FFFF", // closed, and no parameter of a level: no work
+    "  vmovdqa [r11 + rbx*8], ymm5",
+    "  mov [r11 + rbx*8 + 20], ebx",
+    "  LKE_HASH \\tag\\()_mix",
+    "  test dword ptr [r11 + rbx*8 + 26], 0x100FFFF", // closed, and no parameter of a level: no work
     "  jnz 2f",
-    "  mov byte ptr [r8 + rsi*8 + 31], 0",
+    "  mov byte ptr [r11 + rbx*8 + 31], 0",
     "2:",
-    "  mov rax, rdx",
-    "  LKE_ENTER \\tag\\()_tag",
-    "  LKE_SETS rax, rcx, \\state",
+    "  LKE_SETS \\tag\\()_tag, \\state",
     ".endm",
     ".macro LKE_APP la, lf, i, chain",
     ".if \\chain",
@@ -895,49 +1162,319 @@ std::arch::global_asm!(
     "  vpxor xmm1, xmm1, [{K} + 48]",
     "  vpor ymm14, ymm14, ymm1",
     ".endif",
-    "  vpaddb ymm15, ymm15, [{COUNT} + 3200 + rsi*8]",
+    "  vpaddb ymm15, ymm15, [r9 + rbx*8]",
     "  vpsubb ymm0, ymm0, [{LOW} + 32*\\i]", // the window
     "  vpsubusb ymm0, ymm0, [{SPAN} + 32*\\i]",
     "  vpor ymm14, ymm14, ymm0",
-    "  vmovq xmm2, qword ptr [rdi + \\la + 6 + \\lf - 8]", // the numbers times 4: fn, arg, fn, arg
-    "  vmovhps xmm2, xmm2, qword ptr [rdi + \\la - 8]",
-    "  vpsubusb xmm2, xmm2, [{ENDS} + 16*\\i]",
-    "  vpmaddubsw xmm2, xmm2, [{K}]",
-    "  vpmaddwd xmm2, xmm2, [{K} + 16]",
-    "  vpackusdw xmm2, xmm2, xmm2",
-    "  vpmaddwd xmm2, xmm2, [{K} + 32]",
+    "  vpblendd ymm2, ymm10, [rdi + \\la + 6 + \\lf - 8], 0x03", // fn's last 8 digits into dwords 0, 1; the rest from UP
+    "  vpblendd ymm2, ymm2, [rdi + \\la - 16], 0x0C", // arg's last 8 digits into dwords 2, 3
     ".if (\\la == 9) || (\\lf == 9)",
     "  vmovdqu xmm1, [rdi]",
+    ".endif",
+    "  lea rdi, [rdi + r10 + \\la + \\lf + 29]",
+    "  LKE_LOOK",
+    "  vpsubusb ymm2, ymm2, [{ENDS} + 32*\\i]",
+    "  vpmaddubsw ymm2, ymm2, [{K} + 224]",
+    "  vpmaddwd ymm2, ymm2, [{K} + 256]",
+    "  vpackusdw ymm2, ymm8, ymm2", // zeros in dwords 0, 1, 4, 5; ids in 2, 3; APP | 1 << 16 in 7
+    "  vpmaddwd ymm2, ymm2, [{K} + 288]",
+    ".if (\\la == 9) || (\\lf == 9)",
     "  vpshufb xmm1, xmm1, [{LEADS} + 16*\\i]",
     "  vpsubusb xmm1, xmm1, [{K} + 96]",
     "  vpmulld xmm1, xmm1, [{K} + 112]",
-    "  vpaddd xmm2, xmm2, xmm1",
+    "  vpaddd ymm2, ymm2, ymm1",
     ".endif",
-    "  lea rdi, [rdi + r10 + \\la + \\lf + 29]",
-    "  vmovd eax, xmm2",
-    "  vpextrd ecx, xmm2, 1",
-    "  vpand ymm3, ymm9, [r11 + rax*8]", // the two records
+    "  vpextrd esi, xmm2, 2",
+    "  vpextrd ecx, xmm2, 3",
+    "  mov edx, [r11 + rsi*8 + 16]", // td
+    "  vpand ymm3, ymm9, [r11 + rsi*8]", // the two records
     "  vpand ymm4, ymm8, [r11 + rcx*8]",
     "  vpor ymm5, ymm3, ymm4",
     "  vpmaxuw ymm6, ymm3, ymm4",
     "  vpaddusb ymm3, ymm3, ymm4",
-    "  vpand ymm11, ymm11, ymm3",
     "  vpblendd ymm5, ymm5, ymm6, 0x40", // range
     "  vpblendw ymm5, ymm5, ymm3, 0x80", // nargs, work
-    "  vpaddusb ymm5, ymm5, [{K} + 64]",
-    "  vpblendd ymm5, ymm5, ymm2, 0x0C", // fn and arg
-    "  vmovdqa [r8 + rsi*8], ymm5",
-    "  mov edx, [r11 + rax*8 + 16]", // td
-    // joined() leaves c zero. Only a Pi contributes a body. The speculative
-    // index can be any u32, just like the child loads above. Invalid children
-    // and functions without F_TD still go through children() or rollback.
+    // The c dword is zero in both joined masks and in ymm2 (including
+    // nine-digit inputs). For a Pi insert its b directly before the
+    // store: lane 4 at offset -4 is byte 12. Slot 0 has no tag, so
+    // this unaligned load is always inside NODES even on rollback.
     "  cmp byte ptr [r11 + rdx*8 + 28], {PI}",
-    "  jne 6f",
-    "  mov edx, [r11 + rdx*8 + 12]",
-    "  mov [r8 + rsi*8 + 16], edx",
+    "  jne 7f",
+    "  vpblendd ymm2, ymm2, [r11 + rdx*8 - 4], 0x10",
+    "7:",
+    "  vpaddusb ymm5, ymm5, ymm2", // record, fn and arg, td, tag and nargs
+    "  vmovdqa [r11 + rbx*8], ymm5",
+    "  LKE_HASH {MIX_APP}",
+    "  LKE_SETS {APP}, chain",
+    ".endm",
+    // a constant whose name has n digits and whose list has l bytes; what is not at hand is left to `Run::constant`
+    ".macro LKE_CONST n, l, i, state",
+    ".ifc \\state, chain",
+    "  vpxor ymm1, ymm15, [rdi - 32]",
+    "  vpxor ymm1, ymm1, [{AGAINST_CONST}]",
+    "  vpor ymm13, ymm13, ymm1",
+    ".else",
+    "  vmovdqu xmm1, [rdi - 16]",
+    "  vpxor xmm1, xmm1, [{AGAINST_CONST} + 32]",
+    "  vpor ymm14, ymm14, ymm1",
+    ".endif",
+    "  vpsubb ymm0, ymm0, [{CONSTS} + 64*\\i]",
+    "  vpsubusb ymm0, ymm0, [{CONSTS} + 64*\\i + 32]",
+    "  vpor ymm14, ymm14, ymm0",
+    "  vmovq xmm2, qword ptr [rdi + 3 + \\n - 8]", // the name's number times 4
+    "  vpsubusb xmm2, xmm2, [{PLAIN} + 32*\\n]",
+    "  vpmaddubsw xmm2, xmm2, [{K}]",
+    "  vpmaddwd xmm2, xmm2, [{K} + 16]",
+    "  vpackusdw xmm2, xmm2, xmm2",
+    "  vpmaddwd xmm2, xmm2, [{K} + 32]",
+    "  vmovd esi, xmm2",
+    "  cmp esi, r8d",
+    "  jae .Llke_undone",
+    // the list, see `list_key`
+    ".if \\l == 0",
+    "  xor ecx, ecx",
+    "  cmp qword ptr [{LIST_TABLE} + 32], 0",
+    "  jne .Llke_undone",
+    ".else",
+    "  mov rdx, [rdi + 10 + \\n]",
+    ".if \\l < 8",
+    "  shl rdx, 64 - 8*\\l",
+    ".endif",
+    "  imul rcx, rdx, {MIX}",
+    ".if \\l > 8",
+    "  mov rsi, [rdi + 10 + \\n + \\l - 8]",
+    "  add rcx, rsi",
+    "  imul rcx, rcx, {MIX}",
+    ".endif",
+    "  shr rcx, 64 - {LIST_BITS}",
+    "  shl ecx, 6",
+    "  cmp rdx, [{LIST_TABLE} + 64*{LIST_SLOTS}*\\l + rcx + 32]",
+    "  jne .Llke_undone",
+    ".if \\l > 8",
+    "  cmp rsi, [{LIST_TABLE} + 64*{LIST_SLOTS}*\\l + rcx + 40]",
+    "  jne .Llke_undone",
+    "  vmovd esi, xmm2", // the list took rsi
+    ".endif",
+    ".endif",
+    "  movabs rdx, {NAMES_AT}",
+    "  mov edx, [rdx + rsi + {LIST_AT}]", // the name
+    "  vmovd xmm3, edx",
+    "  mov esi, edx",
+    "  shl rsi, 6", // declared, and with as many levels?
+    "  movabs rdx, {INFOS}",
+    "  add rsi, rdx",
+    "  cmp byte ptr [rsi + {INF_KIND}], 0",
+    "  je .Llke_undone",
+    "  mov edx, [rsi + {INF_NUP}]",
+    "  cmp edx, [{LIST_TABLE} + 64*{LIST_SLOTS}*\\l + rcx + 52]",
+    "  jne .Llke_undone",
+    // the last way out was that one: only now the node is written
+    "  mov edx, [rsi + {INF_TY}]",
+    "  vmovdqa ymm1, [{LIST_TABLE} + 64*{LIST_SLOTS}*\\l + rcx]",
+    "  vmovdqa [r11 + rbx*8], ymm1",
+    "  vmovd dword ptr [r11 + rbx*8 + 8], xmm3",
+    "  mov [r11 + rbx*8 + 16], edx",
+    "  mov [r11 + rbx*8 + 20], ebx",
+    "  mov edx, [rsi + {INF_HINT} - 1]", // its byte `hint` to the place of the node's flags
+    "  and edx, {F_BIG} << 8",
+    "  or [r11 + rbx*8 + 28], edx",
+    "  mov esi, [{LIST_TABLE} + 64*{LIST_SLOTS}*\\l + rcx + 48]",
+    "  mov [r12 + rbx], esi",
+    "  vpaddb ymm15, ymm15, [r9 + rbx*8]",
+    "  lea rdi, [rdi + r10 + \\n + \\l + 34]",
+    "  LKE_LOOK",
+    "  mov ecx, [r11 + rbx*8 + 12]", // b (the list of levels): the seed of the hash
+    "  LKE_ENTER chain, 1",
+    ".endm",
+    // a line without a handler: does it define a name? What `Names::add_raw` does. Nothing is kept before all is right
+    // that is not collected, so the line can be left to the cursor
+    ".macro LKE_OTHER state",
+    ".Llke_other_\\state:",
+    "  cmp dword ptr [rdi - 13], 0x226E6922", // "in"
+    "  jne .Llke_leave_\\state",
+    ".ifnc \\state, named",
+    "  vextracti128 xmm1, ymm12, 1", // the binders so far have names that are there: later there will be more
+    "  vmovd edx, xmm1",
+    "  cmp edx, r8d",
+    "  jae .Llke_owed_\\state",
+    ".endif",
+    ".ifc \\state, chain",
+    "  vpxor ymm1, ymm15, [rdi - 32]",
+    "  vpand ymm1, ymm1, [{K} + 192]",
+    "  vpor ymm13, ymm13, ymm1",
+    ".endif",
+    "  mov rcx, [{NAME_LINES} + 64]",
+    "  mov rdx, [{NAME_LINES} + 72]",
+    "  vpaddb ymm7, ymm7, [rdx + r8*8]",
+    "  add rcx, rdi",
+    "  vpxor ymm1, ymm7, [rcx - 24]", // the number stands where `name_text` has it
+    "  cmp byte ptr [rcx - 6], 115", // s, or the n of "num"
+    "  jne .Llke_num_\\state",
+    "  vpand ymm1, ymm1, [{NAME_LINES}]",
+    "  vpor ymm14, ymm14, ymm1",
+    "  vpaddb xmm0, xmm10, [rcx + 6]", // P,"str":"
+    "  vpmovmskb edx, xmm0",
+    "  tzcnt edx, edx",
+    "  imul esi, edx, 64",
+    "  vpsubb xmm0, xmm0, [{PRES} + rsi]",
+    "  vpsubusb xmm0, xmm0, [{PRES} + rsi + 16]",
+    "  vpor ymm14, ymm14, ymm0",
+    "  vmovq xmm2, qword ptr [rcx + rdx + 6 - 2 - 8]",
+    "  vpsubusb xmm2, xmm2, [{PRES} + rsi + 32]",
+    "  vpmaddubsw xmm2, xmm2, [{K}]",
+    "  vpmaddwd xmm2, xmm2, [{K} + 16]",
+    "  vpackusdw xmm2, xmm2, xmm2",
+    "  vpmaddwd xmm2, xmm2, [{K} + 32]",
+    "  lea rsi, [rcx + rdx + 12]", // the text
+    "  vmovd edx, xmm2",
+    "  cmp edx, r8d",
+    "  jae .Llke_undo_name",
+    "  movabs r12, {NAMES_AT}",
+    "  mov edx, [r12 + rdx + {LIST_AT}]", // the parent
+    "  vmovdqa xmm1, [{ENDS_TEXT}]",
+    "  vpcmpistri xmm1, xmmword ptr [rsi], 4", // ecx: the first byte in one of these ranges
+    "  jnc .Llke_long_\\state",
+    ".Llke_text_\\state:",
+    "  cmp dword ptr [rsi + rcx], 0x0A7D7D22", // "}}\n
+    "  jne .Llke_undo_name",
+    "  LKE_NAME str",
+    ".Llke_num_\\state:",
+    "  vpxor ymm1, ymm1, [{NUM_LINE}]",
+    "  vpand ymm1, ymm1, [{NAME_LINES} + 32]",
+    "  vpor ymm14, ymm14, ymm1",
+    "  lea rsi, [rcx + 4]", // I,"pre":
+    "  vpaddb ymm0, ymm10, [rsi]",
+    "  vpmovmskb edx, ymm0",
+    "  tzcnt edx, edx",
+    "  imul eax, edx, 64", // rax as scratch here, 0 again before LKE_NAME
+    "  vpsubb ymm0, ymm0, [{NUMS} + rax]",
+    "  vpsubusb ymm0, ymm0, [{NUMS} + rax + 32]",
+    "  vpor ymm14, ymm14, ymm0",
+    "  lea rcx, [rcx + rdx + 9]", // P}}
+    "  vpaddb xmm0, xmm10, [rcx]",
+    "  vpmovmskb eax, xmm0",
+    "  tzcnt eax, eax",
+    "  imul ebp, eax, 32",
+    "  vpsubb xmm0, xmm0, [{TYPES} + lam_at + rbp]",
+    "  vpsubusb xmm0, xmm0, [{TYPES} + lam_at + rbp + 16]",
+    "  vpor ymm14, ymm14, ymm0",
+    "  vmovq xmm2, qword ptr [rcx + rax - 8]",
+    "  vpsubusb xmm2, xmm2, [{PLAIN} + rbp]",
+    "  vpmaddubsw xmm2, xmm2, [{K}]",
+    "  vpmaddwd xmm2, xmm2, [{K} + 16]",
+    "  vpackusdw xmm2, xmm2, xmm2",
+    "  vpmaddwd xmm2, xmm2, [{K} + 32]",
+    "  lea rbp, [rcx + rax + 17]",
+    "  lea ecx, [rdx - 2]",
+    "  vmovd edx, xmm2",
+    "  cmp edx, r8d",
+    "  jae .Llke_undo_name",
+    "  movabs r12, {NAMES_AT}",
+    "  mov edx, [r12 + rdx + {LIST_AT}]",
+    "  or edx, {NUM_NAME}",
+    "  xor eax, eax",
+    "  LKE_NAME num",
+    ".Llke_long_\\state:", // a longer text; the flag says whether there is a zero in it, which the instruction takes for its end
+    "  jz .Llke_undo_name",
+    "  mov ebp, 16",
+    "2:",
+    "  vpcmpistri xmm1, xmmword ptr [rsi + rbp], 4",
+    "  jc 2f",
+    "  jz .Llke_undo_name",
+    "  add ebp, 16",
+    "  jmp 2b",
+    "2:",
+    "  add ecx, ebp",
+    "  jmp .Llke_text_\\state",
+    ".ifnc \\state, named",
+    ".Llke_owed_\\state:",
+    "  mov eax, {NAME}",
+    "  jmp .Llke_leave_\\state",
+    ".endif",
+    ".endm",
+    // the name with the parent (and `NUM`) in edx and the text of ecx bytes at rsi
+    ".macro LKE_NAME kind",
+    "  vmovd xmm3, edx",
+    "  cmp ecx, 8",
+    "  jae 3f",
+    "  lea r13d, [rcx*8]",
+    "  bzhi r13, [rsi], r13",
+    "  crc32 rdx, r13",
+    "1:",
+    ".if {HASH} != 0xFFFFFFFF",
+    "  and edx, {HASH}",
+    ".endif",
+    "  mov r13d, dword ptr [{STATE}]",
+    "  and r13d, edx",
+    "  cmp qword ptr [r12 + r13*8 + {TAB_AT}], 0",
+    "  jne 4f",
+    "2:",
+    "  shl rdx, 32",
+    "  or rdx, [{STATE} + 16]",
+    "  mov [r12 + r13*8 + {TAB_AT}], rdx",
+    "  mov r13d, edx",
+    "  vmovd dword ptr [r12 + r13*8], xmm3",
+    "  mov rdx, [{STATE} + 8]",
+    "  mov [r12 + r13*8 + 4], edx",
+    "  vmovdqu ymm1, [rsi]",
+    "  vmovdqu [rdx], ymm1",
+    "  add [{STATE} + 8], rcx",
+    "  inc qword ptr [{STATE} + 16]",
+    "  mov [r12 + r8 + {LIST_AT}], r13d",
+    "  add r8d, 4",
+    ".ifc \\kind, str",
+    "  lea rdi, [rsi + rcx + 18]",
+    ".else",
+    "  mov rdi, rbp",
+    "  movabs rbp, {FTAB}",
+    ".endif",
+    "  movabs r12, {LPSETS}",
+    "  LKE_NEXT .Llke_named_t",
+    "3:", // eight bytes or more
+    "  crc32 rdx, qword ptr [rsi]",
+    "  cmp ecx, 16",
+    "  jae 5f",
+    "  lea r13d, [rcx*8 - 64]",
+    "  bzhi r13, [rsi + 8], r13",
+    "  crc32 rdx, r13",
+    "  jmp 1b",
+    "5:",
+    ".ifc \\kind, num",
+    "  jmp .Llke_undo_name",
+    ".else",
+    "  mov r13d, 8",
     "6:",
-    "  LKE_ENTER {APP}",
-    "  LKE_SETS rax, rcx, chain",
+    "  crc32 rdx, qword ptr [rsi + r13]",
+    "  add r13d, 8",
+    "  lea ebp, [r13 + 8]",
+    "  cmp ebp, ecx",
+    "  jbe 6b",
+    "  lea ebp, [rcx*8]",
+    "  and ebp, 56",
+    "  bzhi rbp, [rsi + r13], rbp",
+    "  crc32 rdx, rbp",
+    // what the copy of 32 bytes above leaves out; as long as the name is not entered nobody sees it
+    "  mov rbp, [{STATE} + 8]",
+    "  mov r13d, 32",
+    "7:",
+    "  cmp r13d, ecx",
+    "  jae 8f",
+    "  vmovdqu ymm1, [rsi + r13]",
+    "  vmovdqu [rbp + r13], ymm1",
+    "  add r13d, 32",
+    "  jmp 7b",
+    "8:",
+    "  movabs rbp, {FTAB}",
+    "  jmp 1b",
+    ".endif",
+    "4:", // the slot is taken: the next one, unless it may be this name
+    "  cmp edx, [r12 + r13*8 + {TAB_AT} + 4]",
+    "  je .Llke_undo_name",
+    "  inc r13d",
+    "  and r13d, dword ptr [{STATE}]",
+    "  cmp qword ptr [r12 + r13*8 + {TAB_AT}], 0",
+    "  jne 4b",
+    "  jmp 2b",
     ".endm",
     ".set pi_end, 23", // `},"ie":I}\n` and the 14 bytes in front of the next window
     ".set lam_end, 17",
@@ -945,56 +1482,51 @@ std::arch::global_asm!(
     ".set lam_at, 33*32",
     ".set pi_record, 416",
     ".set lam_record, 448",
+    // the same for numbers of nine digits
+    ".set pi9_end, 23",
+    ".set lam9_end, 17",
+    ".set pi9_at, 66*32",
+    ".set lam9_at, 99*32",
+    ".set pi9_record, 416",
+    ".set lam9_record, 448",
     ".set pi_tag, {PI}",
     ".set lam_tag, {LAM}",
+    ".set pi_mix, {MIX_PI}",
+    ".set lam_mix, {MIX_LAM}",
+    ".set pi9_tag, {PI}",
+    ".set pi9_mix, {MIX_PI}",
+    ".set lam9_tag, {LAM}",
+    ".set lam9_mix, {MIX_LAM}",
     ".pushsection .text.lke_read_lines,\"ax\",@progbits",
     ".p2align 5",
     ".type lke_read_lines,@function",
     "lke_read_lines:",
     "  push rbx",
     "  push rbp",
-    "  mov ebx, esi", // the node at j
-    "  add ebx, dword ptr [{END}]",
+    "  mov ebx, esi",
     "  movabs rbp, {FTAB}",
     "  test eax, eax",
     "  jnz .Llke_chain",
     "  LKE_NEXT .Llke_free_t",
     ".Llke_chain:",
+    "  xor eax, eax",
     "  LKE_NEXT .Llke_chain_t",
-    "  LKE_UNION chain",
-    "  LKE_UNION free",
-    ".Llke_again:",
-    "  vpsubb ymm15, ymm15, [{COUNT} + 3200 + rsi*8]",
-    "  mov eax, {AGAIN}",
+    "  LKE_RARE chain",
+    "  LKE_RARE free",
+    "  LKE_OTHER chain",
+    "  LKE_OTHER free",
+    "  LKE_OTHER named",
+    ".Llke_leave_named:",
     "  LKE_LEAVE",
-    // the slot rdx has a node already: the next free one, unless one on the way says the same as this node. Then the
-    // file repeats itself; the run counts as wrong, and the cursor finds the same (`Exprs::enter`)
-    ".Llke_taken:",
-    "  mov rax, [r8 + rsi*8 + 8]",
-    "  mov ecx, [rbp + rdx*4]", // caller established this slot is occupied
-    "2:",
-    "  cmp rax, [r11 + rcx*8 + 8]",
-    "  je 5f",
-    "3:",
-    "  inc edx",
-    "  and edx, dword ptr [{MASK}]",
-    "  mov ecx, [rbp + rdx*4]",
-    "  test ecx, ecx",
-    "  jnz 2b",
-    "  mov [rbp + rdx*4], ebx",
-    "  ret",
-    "5:",
-    "  movzx ecx, byte ptr [r11 + rcx*8 + 28]",
-    "  cmp cl, [r8 + rsi*8 + 28]",
-    "  jne 3b",
-    ".if {TWINS} == 0",
-    "  vpcmpeqd ymm14, ymm14, ymm14",
-    ".endif",
-
-    "  ret",
-    ".Llke_other_chain:",
-    "  add eax, 256",
-    ".Llke_other_free:",
+    ".Llke_undo_name:",
+    "  mov rdx, [{NAME_LINES} + 72]",
+    "  vpsubb ymm7, ymm7, [rdx + r8*8]",
+    "  mov eax, {NAME}",
+    "  LKE_LEAVE",
+    ".Llke_again:",
+    "  vpsubb ymm15, ymm15, [r9 + rbx*8]",
+    ".Llke_undone:",
+    "  mov eax, {AGAIN}",
     "  LKE_LEAVE",
     ".irp la, 1,2,3,4,5,6,7,8,9",
     ".irp lf, 1,2,3,4,5,6,7,8,9",
@@ -1018,74 +1550,112 @@ std::arch::global_asm!(
     ".p2align 4",
     ".Llke_pi_\\n\\()_\\state:",
     "  LKE_PI \\n, \\state",
+    ".p2align 4",
+    ".Llke_lam9_\\n\\()_\\state:",
+    "  LKE_LAM \\n, \\state, 9",
+    ".p2align 4",
+    ".Llke_pi9_\\n\\()_\\state:",
+    "  LKE_PI \\n, \\state, 9",
     ".endr",
     ".endr",
-    ".irp b, 1,2,3,4,5,6,7,8",
+    ".irp b, 1,2,3,4,5,6,7,8,9",
     ".irp n, 1,2,3,4,5,6,7",
     ".p2align 4",
-    ".Llke_pi_\\b\\()_\\n:",
+    ".Llke_pi_b\\b\\()_\\n:",
     "  LKE_BODY \\b, \\n, ((\\b-1)*7+\\n-1), pi, chain",
     ".p2align 4",
-    ".Llke_lam_\\b\\()_\\n:",
+    ".Llke_lam_b\\b\\()_\\n:",
     "  LKE_BODY \\b, \\n, ((\\b-1)*7+\\n-1), lam, free",
+    ".p2align 4",
+    ".Llke_pi9_b\\b\\()_\\n:",
+    "  LKE_BODY \\b, \\n, ((\\b-1)*7+\\n-1), pi9, chain, 9",
+    ".p2align 4",
+    ".Llke_lam9_b\\b\\()_\\n:",
+    "  LKE_BODY \\b, \\n, ((\\b-1)*7+\\n-1), lam9, free, 9",
+    ".endr",
+    ".endr",
+    ".irp n, 1,2,3,4,5,6,7",
+    ".irp l, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14",
+    ".p2align 4",
+    ".Llke_const_chain_\\n\\()_\\l:",
+    "  LKE_CONST \\n, \\l, ((\\n-1)*{LISTS}+\\l), chain",
+    ".p2align 4",
+    ".Llke_const_free_\\n\\()_\\l:",
+    "  LKE_CONST \\n, \\l, ((\\n-1)*{LISTS}+\\l), free",
     ".endr",
     ".endr",
     ".size lke_read_lines, . - lke_read_lines",
     ".popsection",
     ".pushsection .rodata.lke_read_lines,\"a\",@progbits",
     ".p2align 3",
-    ".Llke_free_t:",
-    ".quad .Llke_other_free",
+    // (each repetition around a line takes its `\\()`: names are put together here)
+    ".macro LKE_PLACE a, b, c",
+    ".quad .Llke_\\a\\()_\\b\\()_\\c",
+    ".endm",
+    ".macro LKE_TABLE name, app, state",
+    ".Llke_\\name\\()_t:",
+    ".quad .Llke_other_\\name",
     ".irp la, 1,2,3,4,5,6,7,8,9",
     ".irp lf, 1,2,3,4,5,6,7,8,9",
-    ".quad .Llke_0_\\la\\()_\\lf",
+    "  LKE_PLACE \\app, \\la, \\lf",
     ".endr",
     ".endr",
-    ".quad .Llke_lam_7_free, .Llke_lam_8_free, .Llke_lam_12_free, .Llke_pi_7_free, .Llke_pi_8_free, .Llke_pi_12_free",
-    ".rept 168",
-    ".quad .Llke_other_free",
+    ".irp tag, lam,pi,no,lam9,pi9,no", // LAM0, PI0, + NINE
+    ".ifc \\tag, no",
+    ".rept 4",
+    ".quad .Llke_other_\\name",
     ".endr",
-    ".Llke_chain_t:",
-    ".quad .Llke_other_chain",
-    ".irp la, 1,2,3,4,5,6,7,8,9",
-    ".irp lf, 1,2,3,4,5,6,7,8,9",
-    ".quad .Llke_1_\\la\\()_\\lf",
+    ".else",
+    ".irp n, 7,8,12",
+    "  LKE_PLACE \\tag, \\n, \\state",
     ".endr",
+    ".endif",
     ".endr",
-    ".quad .Llke_lam_7_chain, .Llke_lam_8_chain, .Llke_lam_12_chain, .Llke_pi_7_chain, .Llke_pi_8_chain, .Llke_pi_12_chain",
-    ".rept 168",
-    ".quad .Llke_other_chain",
+    ".rept {CONST0} - 102",
+    ".quad .Llke_other_\\name",
     ".endr",
-    ".Llke_pi_t:",
-    ".rept 100",
-    ".quad .Llke_again",
-    ".endr",
-    ".irp b, 1,2,3,4,5,6,7,8",
     ".irp n, 1,2,3,4,5,6,7",
-    ".quad .Llke_pi_\\b\\()_\\n",
+    ".irp l, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14",
+    "  LKE_PLACE const_\\state, \\n, \\l",
     ".endr",
     ".endr",
-    ".rept 100",
+    ".endm",
+    "  LKE_TABLE free, 0, free",
+    "  LKE_TABLE named, 0, free",
+    "  LKE_TABLE chain, 1, chain",
+    // by the class of what begins with a binder's body
+    ".macro LKE_BODIES tag",
+    ".Llke_\\tag\\()_t:",
+    ".rept {BODY0}",
     ".quad .Llke_again",
     ".endr",
-    ".Llke_lam_t:",
-    ".rept 100",
-    ".quad .Llke_again",
-    ".endr",
-    ".irp b, 1,2,3,4,5,6,7,8",
+    ".irp b, 1,2,3,4,5,6,7,8,9",
     ".irp n, 1,2,3,4,5,6,7",
-    ".quad .Llke_lam_\\b\\()_\\n",
+    "  LKE_PLACE \\tag, b\\b, \\n",
     ".endr",
     ".endr",
-    ".rept 100",
+    ".rept 7*{LISTS}",
     ".quad .Llke_again",
     ".endr",
+    ".endm",
+    "  LKE_BODIES pi",
+    "  LKE_BODIES lam",
+    "  LKE_BODIES pi9",
+    "  LKE_BODIES lam9",
     ".popsection",
-    BODIES = sym BODIES, TYPES = sym TYPES, THREE = sym THREE, KIND_TEXT = sym KIND_TEXT, LAM_TEXT = sym LAM_TEXT, LAM_MASK = sym LAM_MASK,
-    END = sym END, MASK = sym MASK, FTAB = const FTAB_AT, TWINS = const cfg!(twins) as u32, APP = const APP, LAM = const LAM, PI = const PI,
-    F_WIDE = const F_WIDE, AGAIN = const AGAIN, LAM0 = const LAM0,
-    K = sym K, COUNT = sym COUNT, LOW = sym LOW, SPAN = sym SPAN, ENDS = sym ENDS, LEADS = sym LEADS,
-    UNIONS = const UNIONS, CARRY = const CARRY, MISS = const MISS,
+    BODIES = sym BODIES, TYPES = sym TYPES, LEAD9 = sym LEAD9, THREE = sym THREE, KIND_TEXT = sym KIND_TEXT, LAM_TEXT = sym LAM_TEXT, LAM_MASK = sym LAM_MASK,
+    CLASS_BITS = sym CLASS_BITS, MASK = sym MASK, FTAB = const FTAB_AT, TWINS = const cfg!(twins) as u32, APP = const APP, LAM = const LAM, PI = const PI,
+    F_WIDE = const F_WIDE, AGAIN = const AGAIN, LAM0 = const LAM0, NINE = const NINE,
+    K = sym K, LOW = sym LOW, SPAN = sym SPAN, ENDS = sym ENDS, LEADS = sym LEADS,
+    MIX_APP = const crate::alike::MIX as i32, MIX_LAM = const crate::alike::MIX_LAM as i32, MIX_PI = const crate::alike::MIX_PI as i32, UNIONS_AT = sym UNIONS_AT,
+    UNIONS = const UNIONS, MISS = const MISS, CHAIN = const CHAIN, NAME = const NAME, LPSETS = const LPSETS_AT,
+    CONSTS = sym CONSTS, AGAINST_CONST = sym AGAINST_CONST, PLAIN = sym PLAIN, LIST_TABLE = sym LIST_TABLE, LISTS = const LISTS, MIX = const MIX,
+    LIST_SLOTS = const LIST_SLOTS, LIST_BITS = const LIST_SLOTS.trailing_zeros(), CONST0 = const CONST0, BODY0 = const BODY0,
+    INFOS = const crate::heap::HEAP_END, INF_KIND = const std::mem::offset_of!(crate::info::Info, kind),
+    INF_NUP = const std::mem::offset_of!(crate::info::Info, nup), INF_TY = const std::mem::offset_of!(crate::info::Info, ty),
+    INF_HINT = const std::mem::offset_of!(crate::info::Info, hint), F_BIG = const F_BIG,
+    NAME_LINES = sym NAME_LINES, STATE = sym STATE, PRES = sym PRES, NUMS = sym NUMS, NUM_LINE = sym NUM_LINE, ENDS_TEXT = sym ENDS_TEXT,
+    NAMES_AT = const NAMES_AT, LIST_AT = const LIST_AT - NAMES_AT, TAB_AT = const TAB_AT as i64 - NAMES_AT as i64, NUM_NAME = const NUM_NAME, HASH = const HASH,
 );
 
 #[repr(align(32))]
@@ -1174,20 +1744,79 @@ static LEAST: [u32; 65] = {
     t
 };
 
+const STR: &[u8; 14] = b",\"str\":{\"pre\":";
+const NUM: &[u8; 12] = b",\"num\":{\"i\":";
+
+/// A number that counts lines, and its text.
+struct Count {
+    next: u32, // the number of the next line
+    /// `text_of(next)` as it was before its `step`: the text of the number before
+    text: V,
+    digits: usize, // of `next`, or of the number before if it has fewer
+    /// by number less `base`: `step`
+    steps: Vec<V>,
+    base: u32,
+    /// Up to this number the steps are there, the number of digits stays, and the tables have room (`run_some`).
+    end: u32,
+}
+impl Count {
+    fn new() -> Count {
+        // (no number is u32::MAX)
+        Count { next: u32::MAX, text: v([0; 32]), digits: 1, steps: vec![], base: u32::MAX, end: 0 }
+    }
+    #[cold]
+    #[inline(never)]
+    fn begin(&mut self, next: u32, text_of: fn(u32) -> ([u8; 32], usize)) {
+        let (text, digits) = text_of(next);
+        self.text = unsafe { _mm256_sub_epi8(v(text), v(step(next))) };
+        (self.next, self.digits) = (next, digits);
+    }
+    /// Steps for `lines` numbers from `next` on, or as many as there are and have so many digits: `end`.
+    fn reach(&mut self, lines: usize) {
+        let next = self.next;
+        if next.wrapping_sub(self.base) as usize + lines > self.steps.len() {
+            self.rebase()
+        }
+        let steps = self.base as usize + self.steps.len();
+        // (LEAST is 4 (10^digits + 1))
+        self.end = steps.min(LEAST[self.digits + 1] as usize / 4 - 1).min(next as usize + lines) as u32
+    }
+    fn rebase(&mut self) {
+        if self.steps.is_empty() {
+            self.steps = (0..STEPS).map(|i| v(step(i.max(1) as u32))).collect()
+        }
+        let base = self.next - self.next % ROUND as u32;
+        if base == self.base {
+            return;
+        }
+        self.base = base;
+        for i in (0..STEPS).step_by(ROUND) {
+            // for the number 0 any step will do: it has no template
+            self.steps[i] = v(step((self.base + i as u32).max(1)))
+        }
+    }
+    /// The place from which the step of number n stands at 32 n.
+    #[inline(always)]
+    fn steps_at(&self) -> *const u8 {
+        (self.steps.as_ptr() as *const u8).wrapping_sub(self.base as usize * 32)
+    }
+    /// The cursor has read the next line.
+    #[inline(always)]
+    fn one_more(&mut self) {
+        // (the step may not be there: then `next` stays behind, and `begin` makes the text)
+        let i = self.next.wrapping_sub(self.base) as usize;
+        if i < self.steps.len() && self.next < self.end {
+            self.text = unsafe { _mm256_add_epi8(self.text, self.steps[i]) };
+            self.next += 1
+        }
+    }
+}
+
 /// What stays between two runs.
 pub struct Fast {
-    /// the state of the last run, if the next node is `next`
-    next: u32,
-    end: u32,
-    j: isize,
-    li: usize,
-    text: V,
-    /// names: `{"in":N,"str":{"pre":`, N the number of the name before `name`, its last digit in byte 15; see `text_of`
-    name: u32,
-    name_text: V,
-    name_from: V, // the bytes of it that count
-    /// lists of levels by their text
-    lists: Vec<List>,
+    /// expressions, and names; their numbers in the file
+    nodes: Count,
+    names: Count,
     filled: u32, // bit li: `CLASS` knows the patterns of lines whose number has li digits
     /// lines before this place of the window are for the cursor: a template line among them was not what it looked like
     pub slow: usize,
@@ -1198,79 +1827,42 @@ pub struct Fast {
     /// not the cursor.
     pub kept: u64,
 }
-
-#[derive(Clone, Copy)]
-struct List {
-    key: [u64; 2], // the text between the brackets, 15 bytes at most
-    us: LevelsId,
-    len: u32,
-    set: u32, // its parameters, as `lpset`
-    known: bool,
-}
-const LISTS: usize = if cfg!(tiny) { 2 } else { 1 << 10 };
-const STR: &[u8; 14] = b",\"str\":{\"pre\":";
-const NUM: &[u8; 12] = b",\"num\":{\"i\":";
-/// What a line with `num` has against one with `str`, and the bytes where that matters.
-const NUM_STR: ([u8; 32], [u8; 32]) = {
-    let (mut x, mut m, mut i) = ([0; 32], [255; 32], 0);
-    while i < 16 {
-        if i < NUM.len() {
-            x[16 + i] = STR[i] ^ NUM[i]
-        } else {
-            m[16 + i] = 0
-        }
-        i += 1;
-    }
-    (x, m)
-};
 impl Default for Fast {
     fn default() -> Fast {
-        let none = List { key: [0; 2], us: 0, len: 0, set: 0, known: false };
-        Fast {
-            next: 0,
-            end: 0,
-            j: 0,
-            li: 0,
-            text: v([0; 32]),
-            name: 0,
-            name_text: v([0; 32]),
-            name_from: v([0; 32]),
-            lists: vec![none; LISTS],
-            filled: 0,
-            slow: 0,
-            taken_back: 0,
-            kept: 0,
-        }
+        assert!(LPSETS as usize == LPSETS_AT);
+        Fast { nodes: Count::new(), names: Count::new(), filled: 0, slow: 0, taken_back: 0, kept: 0 }
     }
 }
 impl Fast {
-    /// Make `name_text` for the name `next`, 100 .. 10^9.
-    #[cold]
-    #[inline(never)]
-    fn begin_name(&mut self, next: u32) {
-        name_limit(next as usize);
-        let (text, digits) = text_of(next);
-        let t: [u8; 32] = unsafe { std::mem::transmute(text) };
-        let at = 16 - digits - 6;
-        let t = put(put(t, 16, STR), at, b"{\"in\":");
-        let mut from = [0; 32];
-        from[at..16 + STR.len()].fill(255);
-        (self.name, self.name_text, self.name_from) = (next, v(t), v(from));
+    /// A run may read all of the next `bytes`; the next expression and the next name have these numbers.
+    #[inline(always)]
+    fn clear(&self, node: u32, name: u32, bytes: usize) -> bool {
+        let (e, n) = (&self.nodes, &self.names);
+        e.next == node
+            && n.next == name
+            && (e.end - node) as usize * SHORT >= bytes
+            && (n.end - name) as usize * SHORT_NAME >= bytes
     }
-    /// The running number is `next`, a hundred or more.
     #[cold]
     #[inline(never)]
-    fn begin(&mut self, first: u32) {
-        let next = number_of(first) - 1;
-        let c = 100 - next % 100;
-        self.j = c as isize * -4;
-        self.end = first + id_of(c);
-        (self.text, self.li) = text_of(next);
-        self.next = first;
-        if self.filled >> self.li & 1 == 0 {
-            fill(self.li);
-            self.filled |= 1 << self.li;
+    fn begin_nodes(&mut self, node: u32) {
+        self.nodes.begin(node, text_of);
+        let li = self.nodes.digits;
+        if self.filled >> li & 1 == 0 {
+            fill(li);
+            self.filled |= 1 << li;
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn begin_names(&mut self, name: u32) {
+        self.names.begin(name, name_text_of);
+        let ln = self.names.digits;
+        let l = unsafe { &mut *NAME_LINES.0.get() };
+        (l.from, l.from_num) = ([0; 32], [0; 32]);
+        l.from[16 - ln - 6..16 + STR.len()].fill(255);
+        l.from_num[16 - ln - 6..16 + NUM.len()].fill(255);
+        l.digits = ln as u64
     }
 }
 
@@ -1294,7 +1886,7 @@ fn fill(li: usize) {
         (m >> skip) as u32
     }
     let nines = |n: usize| (0u64, n);
-    let set = |m: u32, class: u8| unsafe { *CLASS.add(m as usize) = class };
+    let set = |m: u32, class: u16| unsafe { *CLASS.add(_pext_u32(m, CLASS_BITS) as usize) = class };
     let mut next: Vec<(u64, usize)> = [
         "{\"app\":{\"arg\":9999",
         "{\"forallE\":{\"binderInfo\"",
@@ -1332,8 +1924,14 @@ fn fill(li: usize) {
     for &n in &next {
         for la in 1..=9 {
             for lf in 1..=9 {
-                set(all(0, &[nines(la), fun, nines(lf), ie, nines(li), end, n]), ((la - 1) * 9 + lf) as u8)
+                set(all(0, &[nines(la), fun, nines(lf), ie, nines(li), end, n]), ((la - 1) * 9 + lf) as u16)
             }
+        }
+    }
+    for i in 0..7 * LISTS {
+        for &n in &next {
+            let line = [bits("e\":"), nines(i / LISTS + 1), bits(",\"us\":["), nines(i % LISTS), bits("]"), ie, nines(li), end, n];
+            set(all(0, &line), CONST0 + i as u16)
         }
     }
     let nine = if li == 9 { NINE } else { 0 };
@@ -1343,24 +1941,24 @@ fn fill(li: usize) {
         for body in 1..10 {
             set(
                 all(HEAD, &[bits("{\"ie\":"), nines(li), bits(",\"lam\":{"), kind, nines(body), name]),
-                LAM0 + nine + k.min(2) as u8,
+                LAM0 + nine + k.min(2) as u16,
             );
             set(
                 all(HEAD, &[bits("{\"forallE\":{"), kind, nines(body), name]),
-                if k == 3 { 0 } else { PI0 + nine + k as u8 },
+                if k == 3 { 0 } else { PI0 + nine + k as u16 },
             );
         }
     }
-    for i in 0..56 {
-        for lt in 1..=8 {
+    for i in 0..if li == 9 { BODY } else { BODY - 7 } {
+        for lt in 1..=9 {
             set(
                 all(0, &[nines(i / 7 + 1), name, nines(i % 7 + 1), ty, nines(lt), ie, nines(li), end]),
-                BODY0 + i as u8,
+                BODY0 + i as u16,
             );
             for &n in &next {
                 set(
                     all(0, &[nines(i / 7 + 1), name, nines(i % 7 + 1), ty, nines(lt), bits("}}\n"), n]),
-                    BODY0 + i as u8,
+                    BODY0 + i as u16,
                 )
             }
         }
@@ -1376,138 +1974,151 @@ impl Kernel {
         }
         if w.lo >= t.fast.slow {
             t.fast.slow = 0;
-            let (lo, hi) = (w.lo, w.hi);
-            // a line has more than 16 bytes
-            let most = self.ex.filed() + (hi - lo) / 16;
-            if most >= number_of(F_END) as usize {
-                return Ok(false);
-            }
-            self.ex.room(most);
-            let to = unsafe { self.run(t, w.ptr().add(lo)) };
-            let to = to as usize - w.ptr() as usize;
+            let (lo, bytes) = (w.lo, w.hi - w.lo);
+            // a run looks at no limit
+            let to = if t.fast.clear(number_of(self.ex.nfile) - 1, t.names.len() as u32, bytes) && self.nm.clear(bytes) {
+                unsafe { self.run(t, w.ptr().add(lo)) as usize - w.ptr() as usize }
+            } else {
+                self.run_some(t, w)
+            };
             if t.fast.slow != 0 {
-                t.fast.slow = to;
-            } else if to != lo {
+                t.fast.slow = to
+            } else {
                 w.lo = to;
-                return Ok(true);
+                if to == w.hi {
+                    return Ok(true);
+                }
             }
         }
+        // this line is none for a run
         let from = unsafe { w.ptr().add(w.lo) };
         let mut c = Cur(from);
+        let (next, names) = (self.ex.nfile, t.names.len());
         match self.read_canonical(t, &mut c) {
             None => Ok(false),
             Some(r) => {
                 r?;
+                if self.ex.nfile != next && t.fast.nodes.next == number_of(next) - 1 {
+                    t.fast.nodes.one_more()
+                }
+                if t.names.len() != names && t.fast.names.next as usize == names {
+                    t.fast.names.one_more()
+                }
                 w.lo += c.0 as usize - from as usize;
                 Ok(true)
             }
         }
     }
-    /// The levels of a list as they stand in the file, the brackets around them: its number, length and set of
-    /// parameters.
+    /// Room for all lines of the next `bytes`, and a run over them, or over a part, when some limit comes before.
     #[cold]
     #[inline(never)]
-    fn level_list_of(&mut self, levels: &[LevelId], mut c: Cur) -> Option<(LevelsId, u32, u32)> {
-        c.0 = unsafe { c.0.sub(1) };
-        let mut ls = vec![];
-        c.list(|i| Some(ls.push(*levels.get(i as usize)?)))?;
-        let us = self.lv.mk_list(&ls);
-        Some((us, ls.len() as u32, self.list_lps(us)))
+    fn run_some(&mut self, t: &mut Tables, w: &mut Window) -> usize {
+        // So many more than the loop can read: then the cursor's lines between the runs, which may be shorter, do not
+        // bring us here again soon.
+        const MORE: usize = if cfg!(tiny) { 1 } else { 1000 };
+        // (the tiny build has no room for a window full of names, and shall come here often)
+        const PART: usize = if cfg!(tiny) { 1 << 12 } else { usize::MAX };
+        let (lo, all) = (w.lo, w.hi - w.lo);
+        let bytes = all.min(PART);
+        let (node, name) = (number_of(self.ex.nfile) - 1, t.names.len());
+        let (nodes, names) = (bytes / SHORT + MORE, bytes / SHORT_NAME + MORE);
+        if node < 100
+            || node as usize + nodes + 1 >= number_of(F_END) as usize
+            || name + names >= FILE_NAMES
+            || !self.nm.ready(names, bytes)
+        {
+            return lo;
+        }
+        self.ex.room(node as usize + 1 + nodes);
+        let f = &mut t.fast;
+        if f.nodes.next != node || f.nodes.next == f.nodes.end {
+            f.begin_nodes(node)
+        }
+        if f.names.next != name as u32 || f.names.next == f.names.end {
+            f.begin_names(name as u32)
+        }
+        f.nodes.reach(nodes);
+        f.names.reach(names);
+        let to = if bytes == all && f.clear(node, name as u32, bytes) {
+            w.hi
+        } else {
+            let nodes = (f.nodes.end - node) as usize * (SHORT + f.nodes.digits);
+            w.line_before(lo + bytes.min(nodes).min((f.names.end - name as u32) as usize * (SHORT_NAME + f.names.digits)))
+        };
+        if to == lo {
+            return lo;
+        }
+        // a stop as at the window's end
+        let there = w.stop(to);
+        let at = unsafe { self.run(t, w.ptr().add(lo)) as usize - w.ptr() as usize };
+        w.go(to, there);
+        at
     }
-    /// Lines with names from p on, as many as come: where the first other line begins.
-    #[inline(never)]
-    unsafe fn names(&mut self, t: &mut Tables, p: *const u8) -> *const u8 {
-        let mut p = p;
-        let mut next = t.names.len() as u32;
-        if !(100..1_000_000_000).contains(&next) {
-            name_limit(t.names.len());
-            let mut c = Cur(p);
-            return if self.line_name(t, &mut c).is_some() { c.0 } else { p };
-        }
-        if t.fast.name != next || next % 100 == 0 {
-            t.fast.begin_name(next)
-        }
-        let (mut text, mut from) = (t.fast.name_text, t.fast.name_from);
-        let mut k = next as usize % 100;
-        loop {
-            let now = _mm256_add_epi8(text, *(COUNT.0.as_ptr() as *const V).add(k));
-            // the byte of `text` where the line begins
-            let begin = _tzcnt_u32(_mm256_movemask_epi8(from) as u32) as usize;
-            let q = p.sub(begin);
-            let x = _mm256_and_si256(_mm256_xor_si256(load(q), now), from);
-            let id = if _mm256_testz_si256(x, x) != 0 {
-                let mut c = Cur(q.add(16 + STR.len()));
-                let id = self.name_str(t, &mut c);
-                (id, c.0)
-            } else {
-                if _mm256_testz_si256(_mm256_xor_si256(x, v(NUM_STR.0)), v(NUM_STR.1)) == 0 {
-                    break;
-                }
-                let mut c = Cur(q.add(16 + NUM.len()));
-                let id = self.name_num(t, &mut c);
-                (id, c.0)
-            };
-            let (Some(id), to) = id else { break };
-            t.names.push(id);
-            (p, text) = (to, now);
-            next += 1;
+    /// The levels of a list as they stand in the file, the brackets around them: its number, length and set of
+    /// parameters.
+    fn level_list_of(&mut self, levels: &[LevelId], c: &mut Cur) -> Option<(LevelsId, u32, u32)> {
+        let (mut ls, mut k) = ([0 as LevelId; 32], 0);
+        c.list(|i| {
+            *ls.get_mut(k)? = *levels.get(i as usize)?;
             k += 1;
-            if k == 100 {
-                t.fast.begin_name(next);
-                (text, from, k) = (t.fast.name_text, t.fast.name_from, 0);
-            }
-        }
-        (t.fast.name, t.fast.name_text) = (next, text);
-        p
+            Some(())
+        })?;
+        let us = self.lv.mk_list(&ls[..k]);
+        Some((us, k as u32, self.list_lps(us)))
     }
     /// Template lines, names and constants from p on. The answer is where the first other line begins; if `slow` is set
     /// then, nothing was read, and the lines before that place hold one that is no template line.
     #[inline(never)]
     unsafe fn run(&mut self, t: &mut Tables, p: *const u8) -> *const u8 {
         let (first, names) = (self.ex.nfile, t.names.len());
-        if t.fast.next != first {
-            if first <= id_of(100) {
-                return p;
-            }
-            t.fast.begin(first);
-        }
         let f = &t.fast;
+        unsafe { (*NAME_LINES.0.get()).steps = f.names.steps_at() }
         let mut s = Run {
             q: p.add(HEAD),
-            j: f.j,
-            end: f.end,
-            nodes: rec(f.end) as *mut u8,
-            lps: lps(f.end),
+            own: first,
+            // the node of number n has the id 4 (n + 1)
+            steps: f.nodes.steps_at().wrapping_sub(32),
             up: opaque(_mm256_set1_epi8(UP as i8)),
             first: opaque(v(const { joined(true) })),
             other: opaque(v(const { joined(false) })),
-            li: f.li,
-            text: f.text,
+            li: f.nodes.digits,
+            text: f.nodes.text,
+            name_text: f.names.text,
             bad: _mm256_setzero_si256(),
             bad_text: _mm256_setzero_si256(),
-            ok: _mm256_set1_epi8(-1),
             most: _mm256_setzero_si256(),
             sets: &mut self.facts.lp,
             names: names as u32 * 4,
             ex: &mut self.ex,
         };
         let repeats = self.ex.repeats;
-        END.store(s.end, Relaxed);
         MASK.store(self.ex.ftab as u32 - 1, Relaxed);
-        let li = s.li;
+        unsafe { UNIONS_AT = (*s.sets).unions.as_ptr() }
         let mut chain = false; // the last line's number and end are still to be compared
         loop {
-            let (mut why, a, b) = s.lines(chain);
-            chain = why > 255;
+            let (mut why, key) = s.lines(chain);
+            chain = why >= CHAIN;
             if why == AGAIN {
                 let x = _mm256_movemask_epi8(_mm256_add_epi8(load(s.q), s.up)) as u32;
-                why = *CLASS.add(x as usize) as u32;
+                why = *CLASS.add(_pext_u32(x, CLASS_BITS) as usize) as u32;
             }
-            match why & 255 {
-                CARRY => {}
+            match why % CHAIN {
                 MISS => {
-                    *s.lps.byte_offset(s.j) = (*s.sets).union(a, b);
-                    s.j += 4;
+                    let own = s.own;
+                    let (x, y) = ((key >> 32) as u32, key as u32);
+                    // a node over a function without td: its c is 0 and it has its flags (as `children` gave them)
+                    let r = &mut *rec(own);
+                    if r.flags & F_TD == 0 {
+                        r.c = 0;
+                        r.flags |= F_OK | F_TD;
+                    }
+                    // a child that is not there marks the run bad (its word is 0)
+                    if x == 0 || y == 0 {
+                        s.bad = _mm256_set1_epi8(-1);
+                    }
+                    *lps(own) = (*s.sets).union_words(x, y);
+                    (*s.ex).enter(own);
+                    s.own += NU;
                 }
                 82 | 92 => s.lam::<0>(&mut chain),
                 83 | 93 => s.lam::<1>(&mut chain),
@@ -1515,37 +2126,27 @@ impl Kernel {
                 85 | 95 => s.pi::<0>(&mut chain),
                 86 | 96 => s.pi::<1>(&mut chain),
                 87 | 97 => s.pi::<2>(&mut chain),
-                _ => {
-                    let begin = (s.q.sub(HEAD) as *const u64).read_unaligned();
-                    if begin == u64::from_le_bytes(*b"{\"const\"") {
-                        if !s.constant(self, t, &mut chain) {
-                            break;
-                        }
-                    } else {
-                        if begin << 16 != u64::from_le_bytes(*b"\0\0{\"in\":") {
-                            break;
-                        }
-                        s.named();
-                        let to = self.names(t, s.q.sub(HEAD));
-                        if chain {
-                            s.last()
-                        }
-                        chain = false;
-                        if s.q == to.add(HEAD) {
-                            break;
-                        }
-                        s.q = to.add(HEAD);
-                        s.names = t.names.len() as u32 * 4;
+                NAME => {
+                    s.named();
+                    let mut c = Cur(s.q.sub(HEAD));
+                    t.names.written(s.names as usize / 4);
+                    if self.line_name(t, &mut c).is_none() {
+                        break;
                     }
+                    if chain {
+                        s.last()
+                    }
+                    chain = false;
+                    s.name_text = _mm256_add_epi8(s.name_text, *(t.fast.names.steps_at().add(s.names as usize * 8) as *const V));
+                    s.q = c.0.add(HEAD);
+                    s.names += 4;
                 }
-            }
-            if s.j == 0 {
-                if chain {
-                    s.last()
-                }
-                chain = false;
-                if !s.carry() {
-                    break;
+                why => {
+                    let is_const = why >= CONST0 as u32 || (s.q.sub(HEAD) as *const u64).read_unaligned() == u64::from_le_bytes(*b"{\"const\"");
+                    if !is_const || !s.constant(self, t, chain) {
+                        break;
+                    }
+                    chain = true;
                 }
             }
         }
@@ -1553,58 +2154,59 @@ impl Kernel {
             s.last()
         }
         s.named();
-        let end = s.own();
+        let end = s.own;
+        t.names.written(s.names as usize / 4);
         let f = &mut t.fast;
-        (f.next, f.end, f.j, f.text) = (end, s.end, s.j, s.text);
-        if s.li != li {
-            f.next = 0
-        }
+        (f.nodes.next, f.nodes.text) = (number_of(end) - 1, s.text);
+        (f.names.next, f.names.text) = (s.names / 4, s.name_text);
         // the differences
-        let mut from = [0u8; 32];
-        for x in &mut from[9 - li..] {
-            *x = 255
-        }
-        let bad = _mm256_or_si256(s.bad, _mm256_and_si256(s.bad_text, v(from)));
-        let ok = _mm256_extract_epi8::<29>(s.ok) as u8 & (F_OK | F_TD) == F_OK | F_TD;
+        let bad = _mm256_or_si256(s.bad, _mm256_and_si256(s.bad_text, v(FROM[s.li])));
         self.ex.nfile = end;
-        if _mm256_testz_si256(bad, bad) == 0 || !ok && !self.children(first) {
+        self.nothing_behind(end);
+        if _mm256_testz_si256(bad, bad) == 0 {
             self.take_back(first);
             t.names.truncate(names);
             self.ex.repeats = repeats;
             t.fast.taken_back += 1;
-            (t.fast.next, t.fast.slow) = (0, 1);
+            (t.fast.nodes.next, t.fast.names.next, t.fast.slow) = (u32::MAX, u32::MAX, 1);
         } else {
             t.fast.kept += number_of(end - first) as u64 + (t.names.len() - names) as u64;
         }
         s.q.sub(HEAD)
     }
-    /// Something is odd with the children in this run. False: one of them does not come earlier. Else a LET, PROJ or
-    /// NAT was applied: its `c` is no td and was taken for one, and the flags show it.
-    #[cold]
-    fn children(&mut self, first: u32) -> bool {
-        for n in ids(first, self.ex.nfile) {
-            let r = unsafe { &mut *rec(n) };
-            if r.tag == CONST {
-                continue;
-            }
-            if r.a.max(r.b) >= n || r.a.min(r.b) == 0 {
-                return false;
-            }
-            if r.tag == APP {
-                r.c = Kernel::app_td(nd(r.a))
-            }
-            r.flags |= F_OK | F_TD;
+    /// Clear the node that comes next. A run cannot have written further: each handler writes to `own` alone and moves
+    /// it on by one when the node is made.
+    #[inline(always)]
+    fn nothing_behind(&mut self, end: u32) {
+        #[cfg(audit)]
+        self.alive(end, end + 8 * NU);
+        unsafe {
+            *rec(end) = Rec::default();
+            *lps(end) = 0;
         }
-        true
     }
+    /// The audit's question: is something left of the nodes from .. to, none of which is there?
+    #[cfg(audit)]
+    fn alive(&self, from: u32, to: u32) {
+        for n in ids(from, to) {
+            if unsafe { *(rec(n) as *const [u64; 4]) != [0; 4] || *lps(n) != 0 } {
+                limit(&format!("AUDIT: the node {} is not there, and its record says something", number_of(n) - 1))
+            }
+        }
+    }
+    /// The nodes from `first` on were never there: the run's own, first .. nfile, are all it can have written, but for
+    /// the next one, and that is clear (`nothing_behind`).
     #[cold]
     fn take_back(&mut self, first: u32) {
+        crate::heap::forget_extent();
         let n = number_of(self.ex.nfile - first) as usize;
         self.ex.leave(first, self.ex.nfile);
         unsafe {
             clear(rec(first) as usize, n * 32);
             clear(lps(first) as usize, n * 4);
         }
+        #[cfg(audit)]
+        self.alive(first, self.ex.nfile + 8 * NU);
         self.ex.nfile = first;
         if self.facts.unknown >= first {
             self.facts.unknown = 0

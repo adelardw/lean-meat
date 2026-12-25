@@ -11,30 +11,46 @@ use crate::info::*;
 use crate::kernel::*;
 use crate::level::LNode;
 
-/// The set of level parameters below a node of the file, exact, as the number of an interned set. 0: the empty set.
-#[inline(always)]
-pub fn lpset(n: u32) -> u32 {
-    debug_assert!(is_file(n));
-    unsafe { *lps(n) }
-}
-/// The reader's templates (`read_fast`): from the pattern of 32 bytes to the shape of the line, 0: none. Touched in a
-/// few pages only.
-pub const CLASS: *mut u8 = (0x3000_0000_0000u64 + (16 << 30)) as *mut u8;
-
-pub fn map_facts() {
-    map_fixed(CLASS as usize, 1usize << 32);
-}
+/// The first names met as parameters that a plain word holds, one bit each. The tiny build holds 2, so that every path
+/// is walked.
+pub const PLAIN_BITS: u32 = if cfg!(tiny) { 2 } else { 31 };
+/// Slots of the memo from a plain word to its interned set: a power of two.
+const PLAIN_MEMO: usize = 1 << 14;
+/// The reader uses a projection of the sign mask as a dispatch hint.
+/// These bits distinguish all different masks emitted by the current
+/// template grammar. A miss or collision still takes the ordinary
+/// byte validation and rollback path.
+pub static CLASS_BITS: u32 = 0xffbf_07ab;
+pub const CLASS_BYTES: usize = 2 << CLASS_BITS.count_ones();
+/// The class selects a tentative handler. All input bytes are still checked.
+pub const CLASS: *mut u16 = CLASS_AT as *mut u16;
+pub const CLASS_AT: usize = 0x3008_0000_0000;
 
 /// Interned sets of parameter names, each sorted by id. Equal numbers: equal sets, and the other way round.
+///
+/// `LPSETS[n]` is a word about a node: 0 = not there (no F_OK). Bit 31 = plain: the node is there, has F_TD, and its
+/// parameters are among the first `PLAIN_BITS` names the checker met as parameters (`level_lps`); bits 0 .. 30 are the
+/// complement of its set, bit i for the name of bit i. Not plain: bit 30 = there and has F_TD, bits 0 .. 29 = the
+/// interned set's number + 1; LET, PROJ and NAT have bit 30 clear (they have no F_TD). Two plain words joined by `and`
+/// give the complement of the union of their sets; that is what the loop of `read_fast` does.
 pub struct Sets {
     sets: Vec<Box<[NameId]>>,
     table: crate::name::TextMap<Box<[NameId]>, u32>,
     /// Direct-mapped by the crc32 of the key (not of b with a as the seed: that depends on a ^ b alone); `read_fast`
-    /// looks here, too.
+    /// looks here, too. The key is the two words of a node's children (first << 32 | second), the value the word of
+    /// their union; only pairs of words that are plain or have bit 30 (both children there, with td) are entered.
     pub unions: Vec<Union>,
+    /// The same for pairs of interned set numbers (`union`).
+    set_unions: Vec<Union>,
     of_level: Vec<u32>, // by level: its set + 1, 0: not known
     of_list: Vec<u32>,
     within: IdMap<u64, bool>, // (set, parameter list)
+    /// By name: its bit among the first `PLAIN_BITS` met as parameters, + 1; 0: none.
+    bits: Vec<u32>,
+    /// The name of each bit, in order.
+    bit_names: Vec<NameId>,
+    /// By plain word: its interned set number; 0: empty (no plain word is 0).
+    plain: Vec<(u32, u32)>,
 }
 /// Two sets (the first << 32 | the second) and their union.
 #[derive(Clone, Copy)]
@@ -49,10 +65,15 @@ impl Default for Sets {
         Sets {
             sets: vec![Box::new([])],
             table: std::iter::once((Box::from([]), 0)).collect(),
-            unions: vec![Union { key: 0, set: 0 }; UNIONS],
+            // no pair of words is all ones twice: that is the fast path of the loop
+            unions: vec![Union { key: u64::MAX, set: 0 }; UNIONS],
+            set_unions: vec![Union { key: 0, set: 0 }; UNIONS],
             of_level: vec![],
             of_list: vec![],
             within: Default::default(),
+            bits: vec![],
+            bit_names: vec![],
+            plain: vec![(0, 0); PLAIN_MEMO],
         }
     }
 }
@@ -72,6 +93,74 @@ impl Sets {
         self.table.insert(v.into(), i);
         i
     }
+    /// Gives a name a bit if it has none and there are bits left: the order `level_lps` meets them.
+    #[inline(always)]
+    fn param_bit(&mut self, p: NameId) {
+        if p as usize >= self.bits.len() {
+            crate::heap::longer(&mut self.bits, p as usize + 1)
+        }
+        if self.bits[p as usize] == 0 && self.bit_names.len() < PLAIN_BITS as usize {
+            self.bit_names.push(p);
+            self.bits[p as usize] = self.bit_names.len() as u32;
+        }
+    }
+    /// The bits of a set's names among the first `PLAIN_BITS`; None: one is beyond.
+    #[inline(always)]
+    fn mask(&self, s: u32) -> Option<u32> {
+        let mut m = 0u32;
+        for &p in self.get(s) {
+            let b = *self.bits.get(p as usize).unwrap_or(&0);
+            if b == 0 {
+                return None;
+            }
+            m |= 1 << (b - 1);
+        }
+        Some(m)
+    }
+    /// The word of a node that is there: `td`: it has F_TD.
+    #[inline(always)]
+    pub fn encode(&self, s: u32, td: bool) -> u32 {
+        if td {
+            if let Some(m) = self.mask(s) {
+                return 0x8000_0000 | (0x7FFF_FFFF & !m);
+            }
+            0x4000_0000 | (s + 1)
+        } else {
+            s + 1
+        }
+    }
+    /// The interned set number of a word; 0: none (not there, or no parameters).
+    #[inline(always)]
+    pub fn decode(&mut self, w: u32) -> u32 {
+        if w == 0 {
+            return 0;
+        }
+        if w & 0x8000_0000 == 0 {
+            let s = (w & 0x3FFF_FFFF) - 1;
+            return if (s as usize) < self.sets.len() { s } else { 0 };
+        }
+        let at = (w.wrapping_mul(0x9E37_79B9) >> (32 - PLAIN_MEMO.trailing_zeros())) as usize;
+        let e = self.plain[at];
+        if e.0 == w {
+            return e.1;
+        }
+        self.decode_plain(w, at)
+    }
+    #[cold]
+    #[inline(never)]
+    fn decode_plain(&mut self, w: u32, at: usize) -> u32 {
+        let mut v: Vec<NameId> = (0..PLAIN_BITS).filter(|i| w >> i & 1 == 0).map(|i| self.bit_names[i as usize]).collect();
+        v.sort_unstable();
+        let s = self.intern(v);
+        self.plain[at] = (w, s);
+        s
+    }
+    /// The set of level parameters below a node of the file, exact, as the number of an interned set. 0: the empty set.
+    #[inline(always)]
+    pub fn lpset(&mut self, n: u32) -> u32 {
+        debug_assert!(is_file(n));
+        self.decode(unsafe { *lps(n) })
+    }
     #[inline(always)]
     pub fn union(&mut self, a: u32, b: u32) -> u32 {
         if a == b || b == 0 {
@@ -82,7 +171,7 @@ impl Sets {
         }
         let key = (a as u64) << 32 | b as u64;
         let at = unsafe { std::arch::x86_64::_mm_crc32_u64(0, key) } as usize & (UNIONS - 1);
-        let u = unsafe { *self.unions.get_unchecked(at) };
+        let u = unsafe { *self.set_unions.get_unchecked(at) };
         if u.key == key {
             u.set
         } else {
@@ -100,8 +189,21 @@ impl Sets {
         v.sort_unstable();
         v.dedup();
         let r = self.intern(v);
-        self.unions[at] = Union { key: (a as u64) << 32 | b as u64, set: r };
+        self.set_unions[at] = Union { key: (a as u64) << 32 | b as u64, set: r };
         r
+    }
+    /// The word of a node over two children with the words `x` (first) and `y` (second): the union of their sets; the
+    /// node has F_TD. Pairs of words that are plain or have bit 30 are kept in `unions` for the loop.
+    pub fn union_words(&mut self, x: u32, y: u32) -> u32 {
+        let (a, b) = (self.decode(x), self.decode(y));
+        let s = self.union(a, b);
+        let w = self.encode(s, true);
+        if x & 0xC000_0000 != 0 && y & 0xC000_0000 != 0 {
+            let key = (x as u64) << 32 | y as u64;
+            let at = unsafe { std::arch::x86_64::_mm_crc32_u64(0, key) } as usize & (UNIONS - 1);
+            self.unions[at] = Union { key, set: w };
+        }
+        w
     }
 }
 
@@ -128,9 +230,13 @@ impl Kernel {
         let s = if !self.lv.has_param(l) {
             0
         } else {
+            crate::tables::deep();
             match self.lv.get(l) {
                 LNode::Zero => 0,
-                LNode::Param(p) => self.facts.lp.intern(vec![p]),
+                LNode::Param(p) => {
+                    self.facts.lp.param_bit(p);
+                    self.facts.lp.intern(vec![p])
+                }
                 LNode::Succ(a) => self.level_lps(a),
                 LNode::Max(a, b) | LNode::IMax(a, b) => {
                     let (a, b) = (self.level_lps(a), self.level_lps(b));
@@ -140,7 +246,7 @@ impl Kernel {
         };
         let v = &mut self.facts.lp.of_level;
         if v.len() <= l as usize {
-            v.resize(l as usize + 1, 0)
+            crate::heap::longer(v, l as usize + 1)
         }
         v[l as usize] = s + 1;
         s
@@ -158,7 +264,7 @@ impl Kernel {
         }
         let v = &mut self.facts.lp.of_list;
         if v.len() <= ls as usize {
-            v.resize(ls as usize + 1, 0)
+            crate::heap::longer(v, ls as usize + 1)
         }
         v[ls as usize] = s + 1;
         s
@@ -178,26 +284,48 @@ impl Kernel {
         self.facts.lp.within.insert(key, b);
         b
     }
-    /// What the plain reader owes to a node it has just made: td and the set of parameters.
+    /// What the plain reader owes to a node it has just made: td, the word of its set of parameters. The word
+    /// is joined as the loop of `read_fast` joins it: two plain children by `and` (no set is interned), else through
+    /// `union_words`; so both readers intern the same sets in the same order.
     pub fn node_facts(&mut self, n: u32) {
         let r = nd(n);
-        let s = if r.flags & F_LP == 0 {
-            0
+        let w = if r.flags & F_LP == 0 {
+            self.facts.lp.encode(0, r.flags & F_TD != 0)
         } else {
             match r.tag {
-                SORT => self.level_lps(r.a),
-                CONST => self.list_lps(r.b),
-                APP | LAM | PI => self.facts.lp.union(lpset(r.a), lpset(r.b)),
-                LET => {
-                    let s = self.facts.lp.union(lpset(r.a), lpset(r.b));
-                    self.facts.lp.union(s, lpset(r.c))
+                SORT => {
+                    let s = self.level_lps(r.a);
+                    self.facts.lp.encode(s, true)
                 }
-                PROJ => lpset(r.c),
+                CONST => {
+                    let s = self.list_lps(r.b);
+                    self.facts.lp.encode(s, true)
+                }
+                APP | LAM | PI => {
+                    let (x, y) = unsafe { (*lps(r.a), *lps(r.b)) };
+                    if x & y & 0x8000_0000 != 0 {
+                        x & y
+                    } else {
+                        self.facts.lp.union_words(x, y)
+                    }
+                }
+                LET => {
+                    let (x, y, z) = unsafe { (*lps(r.a), *lps(r.b), *lps(r.c)) };
+                    let (a, b, c) = (self.facts.lp.decode(x), self.facts.lp.decode(y), self.facts.lp.decode(z));
+                    let s = self.facts.lp.union(a, b);
+                    let s = self.facts.lp.union(s, c);
+                    self.facts.lp.encode(s, false)
+                }
+                PROJ => {
+                    let x = unsafe { *lps(r.c) };
+                    let s = self.facts.lp.decode(x);
+                    self.facts.lp.encode(s, false)
+                }
                 _ => 0,
             }
         };
         unsafe {
-            *lps(n) = s;
+            *lps(n) = w;
         }
         self.set_types(n, n + NU);
     }
@@ -205,8 +333,8 @@ impl Kernel {
     #[inline(always)]
     pub fn app_td(f: &Rec) -> u32 {
         if f.flags & F_TD != 0 {
-            let t = nd(f.c);
-            if t.tag == PI { t.b } else { 0 }
+            let ty = nd(f.c);
+            if ty.tag == PI { ty.b } else { 0 }
         } else {
             0
         }
@@ -215,6 +343,15 @@ impl Kernel {
     /// added: what is visible here stays visible (condition 1). False: a node repeats an earlier one (`Exprs::enter`).
     pub fn new_nodes(&mut self) -> bool {
         let (first, last) = (self.facts.done.max(id_of(1)), self.ex.nfile);
+        // a planted error: numbers for nodes that may be read again
+        #[cfg(flow_attack)]
+        if crate::shape::broken("sh_early") {
+            for n in ids(first, last) {
+                if nd(n).range != 0 && nd(n).tag != BVAR {
+                    unsafe { crate::shape::one_shape(n, n, first) };
+                }
+            }
+        }
         if !self.ex.dedup && std::mem::take(&mut self.ex.repeats) {
             return false;
         }
@@ -226,16 +363,16 @@ impl Kernel {
         #[cfg(audit)]
         for n in ids(first, last) {
             let r = nd(n);
+            if !crate::heap::flags_stand(n) {
+                limit(&format!("AUDIT: the flags of node {n} are not those of its parts"))
+            }
             let body = match r.tag {
                 LAM | PI => r.b,
                 LET => r.c,
                 _ => continue,
             };
-            if nd(body).range == RANGE_MAX {
-                let left = nd(body).extent() - 1;
-                if (r.range as u32) < left.min(RANGE_MAX as u32) {
-                    limit("AUDIT: truncated binder range")
-                }
+            if nd(body).extent() as usize >= crate::clo::DEPTH {
+                limit(&format!("AUDIT: the binder {n} over an unsupported range"))
             }
         }
         if !self.facts.alone {

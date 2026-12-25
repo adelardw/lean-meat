@@ -1,12 +1,22 @@
 //! Programs: their tables and how they are run.
 //!
-//! One array of 32-bit words. Its first `CEND` words are the *cells* of the check that runs: the last arguments of both
-//! spines, inner spines, levels by slot of the parameter's name. The words from `FIRST` on are programs. A program is a
-//! list of fetches, then blocks of eight equalities between two words (a cell, or a constant that stands in the
-//! program), all of which must hold.
+//! A program says of two spines f and x whether the type f wants and the type of x are one term. It has four parts, and
+//! all of them must hold:
+//! 1. *Visits*, four at a time in a layer: the node in one cell is read, and its words `a` and `b` go to two new cells.
+//!    So a spine is taken apart from its end. A layer reads only what earlier ones brought.
+//! 2. *Terms*, eight at a time: kind and number of arguments of the node in a cell (`S`); a cell and a constant (`K`);
+//!    two cells (`C`); the kind and number of arguments below a head that is a variable (`O`).
+//! 3. *Levels*, eight at a time, before them what `succ`, `max`, `imax` give.
+//! 4. *Lifted terms*: the node in one cell is the one in another, read some binders further in.
 //!
-//! A fetch steps through nodes before it knows what they are: every `nd(u32)` can be read (`clo::FREE`), and nothing
-//! fetched counts unless the equality on kind and number of arguments (`SIG`) of the same fetch holds too.
+//! A visit steps through nodes before anybody knows what they are: every `nd(u32)` can be read (module
+//! `tables`), and nothing that was brought counts unless kind and number of arguments (`S`) hold for each node on
+//! the way. The levels are looked at only when all terms hold: only then is a word that says which list to read known
+//! to be the number of a list.
+//!
+//! **The window**: words at a fixed address, so that a gather with one base reaches the cells of the check that runs
+//! and the levels of all heads and lists. A level is a word of it, at the place (word in a cell) + (row): the cell
+//! holds the number of a head's record, or of a list of levels, or 0.
 use super::compile::Sc;
 use super::run::*;
 use crate::heap::*;
@@ -26,45 +36,65 @@ const fn bits(b: u32, tiny: u32) -> u32 {
         b
     }
 }
-pub const CB: u32 = bits(21, 3); // program cache: entries of 16 bytes
-const WORDS: usize = if TINY { FIRST as usize + ROOM + 3000 } else { 1 << 26 };
-/// The longest program is shorter.
-const ROOM: usize = 8192;
-const LISTB: u32 = bits(20, 5);
-pub const LAST: usize = (1 << LISTB) - 1;
+pub const CB: u32 = bits(22, 3); // program cache: entries of 32 bytes
+const WORDS: usize = if TINY { ROOM + 3000 } else { 1 << 26 };
+/// The longest program is shorter (`pair_compile` has the sizes of its parts).
+pub const ROOM: usize = 4608;
 pub const HEADB: u32 = bits(19, 4);
 pub const OPB: u32 = bits(16, 2);
-const LIFTB: u32 = bits(18, 2);
-// of the left head, then of the right: 8 levels by slot, 8 parameter names, 8 successors of the levels
-pub const CL: u32 = 8;
-pub const CA: u32 = 56; // left spine, argument j from the end
-pub const CX: u32 = 120; // right spine; or the variables of the domain, by slot
-pub const CN: u32 = 184; // inner spines
-pub const CEND: u32 = 1024;
-pub const FIRST: u32 = 1 << 16;
-/// From here on a word is no level: one with a larger number has no word, whoever meets it gives up. What stands in its
-/// place has bit 31, and two such words that are compared are never equal: `1 << 31` and the head (`no_head`) or the
-/// list and position (`see_const`), bit 30 and a count (`level_op2`).
+pub const LIFTB: u32 = bits(18, 2);
 pub const NOLEVEL: u32 = if TINY { 96 } else { 1 << 28 };
 /// Kind and number of arguments in the last word of a record.
 pub const SIG: u32 = 0x00ff_00ff;
+/// The number of arguments there.
+pub const SIG_N: u32 = 0x00ff_0000;
+/// An application with so many arguments that nobody has counted them.
+pub const SIG_FULL: u32 = (NARGS_MAX as u32) << 16 | APP as u32;
 
-pub const F_LV: u32 = 1 << 31; // the levels of the heads are needed
-pub const F_SU: u32 = 1 << 30; // and their successors
-pub const OFF: u32 = (1 << 28) - 1;
+pub const WIN_AT: usize = 0x3400_0000_0000;
+pub const WIN: *mut u32 = WIN_AT as *mut u32;
+pub const WIN_BYTES: usize = 4 * (W_LISTS as usize + (8 << ROW_L));
+/// Layers of a program at most; their cells, and behind them the results of level operations.
+pub const LAYERS: usize = 120;
+pub const CEND: usize = C_MADE as usize + 32;
+/// The first of the cells for results of level operations.
+pub const C_MADE: u32 = 8 * (LAYERS as u32 + 1);
+// Cells 0 to 3: the words of f, then of x (layer 0). Layer t has the cells from 8 t on.
+/// The numbers of the records of both heads (`HEADS`), and a word that is always 0.
+pub const C_HEAD: u32 = 4;
+pub const C_ZERO: u32 = 6;
+/// Row q of the heads: word q of each record; row j of the lists: level j of each list.
+pub const W_HEADS: u32 = 1 << 24;
+pub const W_LISTS: u32 = 1 << 29;
+pub const ROW_H: u32 = 19;
+const ROW_L: u32 = 26; // no list has a larger number (`Levels::mk_list`)
+const _: () = assert!(ROW_L + 3 <= 29 && HEADB < 29);
+const _: () = assert!(HEADB <= ROW_H && W_HEADS + (24 << ROW_H) <= W_LISTS && CEND < W_HEADS as usize);
+#[inline(always)]
+pub const fn row_head(q: u32) -> u32 {
+    W_HEADS + (q << ROW_H)
+}
+#[inline(always)]
+pub const fn row_list(j: u32) -> u32 {
+    W_LISTS + (j << ROW_L)
+}
 
 #[repr(C, align(64))]
 pub struct Al<T>(pub T);
-/// off: first word of the program, flags above. kind: 0 no answer, 1 always equal, 2 general, 3.. one block of
-/// equalities (`run`).
-#[repr(C, align(16))]
+/// run: the machine code for it. off: the address of the program. kind: 0 no answer, 1 always equal, `GENERAL`, or a
+/// `SMALL` one with its shape (`small_kind`).
+#[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct Ent {
     pub key: u64, // 0: empty (no node has the id 0)
+    pub run: u64,
     pub off: u32,
     pub kind: u32,
 }
-/// Of a head constant with levels: levels, names, successors, each by slot; then its substitution (`Levels::sub`).
+pub const GENERAL: u32 = 2;
+pub const SMALL: u32 = 3;
+/// Of a head constant with levels: levels, names, successors, each by slot; then its substitution (`Levels::sub`); the
+/// last word is 0.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct Head(pub [u32; 32]);
@@ -75,17 +105,161 @@ pub struct LOp {
     pub r: u32,
     z: u32,
 }
-pub static mut CODE: Al<[u32; WORDS]> = Al([0; WORDS]);
-pub static mut CACHE: Al<[Ent; 1 << CB]> = Al([Ent { key: 0, off: 0, kind: 0 }; 1 << CB]);
-/// By level list: its first eight levels. The last entry stands for all lists that have none, and holds no level.
-pub static mut LISTS: Al<[[u32; 8]; 1 << LISTB]> = Al([[0; 8]; 1 << LISTB]);
+/// Each program is written behind the last one, where one comparison with `WORDS` bounds it: so it has a wall. The other
+/// tables here are asked at a hash cut to their size.
+pub static mut CODE: crate::tables::Walled<[u32; WORDS]> = crate::tables::Walled([0; WORDS], crate::tables::WALL);
+/// The program cache. In front of it stands where a node goes that has no program there, by its distance (`open_front`).
+#[repr(C, align(128))]
+pub struct Cache {
+    pub ways: [u8; 128],
+    pub e: [Ent; 1 << CB],
+}
+pub static mut CACHE: Cache = Cache { ways: [0; 128], e: [Ent { key: 0, run: 0, off: 0, kind: 0 }; 1 << CB] };
+/// Called once at the start. An entry is named by its distance from the first one, in bytes, and 31; the front has 0 for a
+/// question without a program and a kind of its own for each node that asks nothing, all below 31.
+unsafe fn open_front() {
+    let to = |kind: i32, way: usize| {
+        let at = (128 - 31 + kind + 8) as usize;
+        (addr_of_mut!(CACHE) as *mut u8).add(at).cast::<u64>().write_unaligned(LKE_PAIR_WAYS[way])
+    };
+    to(0, 4);
+    to(0xffff_ff9fu32 as i32, 6);
+    to(0xffff_ffdfu32 as i32, 6);
+    to(0xffff_ffafu32 as i32, 7);
+    to(0xffff_ffefu32 as i32, 7)
+}
+/// The factors of the two halves of a key (`place`).
+pub const KEY_X: u32 = 0x9e37_79b1;
+pub const KEY_Y: u32 = 0x85eb_ca77;
 pub static mut HEADS: Al<[Head; 1 << HEADB]> = Al([Head([0; 32]); 1 << HEADB]);
 pub static mut OPS: Al<[LOp; 1 << OPB]> = Al([LOp { key: 0, r: 0, z: 0 }; 1 << OPB]);
 /// Lifted terms found equal: (node, node), by how much (from 1).
-static mut LIFT: Al<[(u64, u64); 1 << LIFTB]> = Al([(0, 0); 1 << LIFTB]);
+pub static mut LIFT: Al<[(u64, u64); 1 << LIFTB]> = Al([(0, 0); 1 << LIFTB]);
+/// A place of the direct table of heads: `key` = up << 32 | ls, `head` = the number of its record (0: empty, or no
+/// head). A hit is the truth: `s.heads` is written only together with this place, and a head is entered only after its
+/// list is put (`see_const_slow` puts the list before `add_head`), so a hit needs no test of `s.lists`.
+/// Its size and that of `SUCC_M` were chosen on fresh-lake and fresh-lean: 2^16 places of each save nothing more.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct HeadPlace {
+    key: u64,
+    head: u32,
+}
+const HEADP: usize = if TINY { 1 << 4 } else { 1 << 13 };
+static mut HEAD_T: Al<[HeadPlace; HEADP]> = Al([HeadPlace { key: 0, head: 0 }; HEADP]);
+/// A memo of `canon(mk(Succ(l)))` by l: (l, su), su = 0: none. The successor of a level is never 0, and `mk` and
+/// `canon` give the same number for the same l for the whole run.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct SuccPlace {
+    l: u32,
+    su: u32,
+}
+const SUCCP: usize = if TINY { 1 << 4 } else { 1 << 12 };
+static mut SUCC_M: Al<[SuccPlace; SUCCP]> = Al([SuccPlace { l: 0, su: 0 }; SUCCP]);
+/// The nodes of the file below this one belong to lines that have begun, and stay: `facts.done`, as `pair_block` was told it. It
+/// stands here because `shifted` runs below callers that hold the kernel as `self`: they do not hand it on, and nothing here
+/// reads it by its address.
+pub static mut BEGUN: u32 = 0;
 /// The file's node for variable i; 0: there is none yet.
-pub const BVS: usize = 1 << 17;
+pub const BVS: usize = 1 << 18;
 pub static mut BV: Al<[u32; BVS]> = Al([0; BVS]);
+
+/// The head of a general program. Its layers lie in front of it, 8 bytes each, the last one next to it. Behind it: `S`, `K`, `C`, `O` blocks, level operations, level blocks, lifted terms.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Prog {
+    /// where the machine code goes on: after the visits, after the terms, after the levels
+    pub terms: u64,
+    pub then: u64,
+    pub after: u64,
+    /// addresses of the level operations and of the lifted terms
+    pub levels: u32,
+    pub lifts: u32,
+    pub layers: u8,
+    pub s: u8, // blocks
+    pub k: u8,
+    pub c: u8,
+    pub o: u8,
+    pub ops: u8,
+    pub lv: u8,
+    pub pad: u8,
+    pub nlifts: u64,
+}
+/// Eight cells and what the last word of the node in each says.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Consts {
+    pub at: [u16; 8],
+    pub is: [u32; 8],
+}
+/// Eight pairs of cells; the two words and `is` give 0 together (exclusive or). In an `O` block: the node in `l` has the
+/// arguments of the one in `r` and `is` more.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pairs {
+    pub l: [u16; 8],
+    pub r: [u16; 8],
+    pub is: [u32; 8],
+}
+/// A level is made: the words at (cell bx) + ox and (cell by) + oy, each with its constant put on, the operation in
+/// bits 28 and up of the second one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LevelOp {
+    pub bx: u16,
+    pub by: u16,
+    pub ox: u32,
+    pub oy: u32,
+    pub cx: u32,
+    pub cy: u32,
+    pub to: u32,
+}
+/// Eight equalities of levels: the word at (cell l) + ol, the word at (head r) + or, and `is` give 0 together. `r` has
+/// the bytes that bring the number of a head's record (`HEAD_BYTES`), or `NO_BYTES`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Levels8 {
+    pub l: [u16; 8],
+    pub ol: [u32; 8],
+    pub r: [u32; 8],
+    pub or: [u32; 8],
+    pub is: [u32; 8],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Lifted {
+    pub x: u16,
+    pub v: u16,
+    pub by: u32,
+}
+/// A program without visits: up to four equalities between the last four arguments of f, those of x, and constants;
+/// then up to eight between words of the records of both heads.
+/// A single term equation may select one argument from each of the
+/// last 15 positions. The two 4-bit lengths in kind encode the positions
+/// plus one, or 0 for an unused side. Its handler needs no shuffle.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Small {
+    pub f: [u32; 4], // bytes that bring an argument, or `NO_BYTES`
+    pub x: [u32; 4],
+    pub is: [u32; 4],
+    pub lf: [u8; 8],
+    pub lx: [u8; 8],
+    pub lis: [u32; 8],
+}
+/// What `vpshufb` takes: word i of its operand; nothing, which is 0.
+pub const HEAD_BYTES: u32 = 0x0302_0100;
+pub const NO_BYTES: u32 = 0x8080_8080;
+#[inline(always)]
+pub const fn word_bytes(i: u32) -> u32 {
+    HEAD_BYTES + i * 0x0404_0404
+}
+/// The kind of a small program: arguments of f and x it reads, whether it has levels.
+#[inline(always)]
+pub const fn small_kind(da: u32, db: u32, lv: bool) -> u32 {
+    SMALL | da << 8 | db << 12 | (lv as u32) << 16
+}
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stat {
@@ -105,7 +279,8 @@ pub struct St {
     pub clen: usize,
     heads: IdMap<(u32, u32), u32>,
     nheads: u32,
-    slots: IdMap<NameId, u32>, // of a parameter's name
+    slots: Vec<u32>, // by a parameter's name: its slot number + 1; 0: none yet
+    nslots: u32,     // distinct names given a slot
     lists: Vec<bool>,
     /// file nodes of `Nat`, `String`, `ByteArray`, once literals are allowed
     pub lits: [u32; 3],
@@ -128,10 +303,11 @@ pub fn st() -> &'static mut St {
 #[inline(never)]
 fn start(s: &mut Option<St>) {
     *s = Some(St {
-        clen: FIRST as usize,
+        clen: 2, // programs lie at multiples of 8 bytes, and 0 is none
         heads: Default::default(),
         nheads: 1,
-        slots: Default::default(),
+        slots: Vec::new(),
+        nslots: 0,
         lists: vec![],
         lits: [0; 3],
         st: Stat::default(),
@@ -140,18 +316,58 @@ fn start(s: &mut Option<St>) {
         if !same_places() {
             limit("pair: the machine code reads at other addresses")
         }
-        HEADS.0[0] = no_head(0);
-        LISTS.0[LAST] = [1 << 31 | 0x3fff_ffff; 8];
+        open_front();
+        put_head(0, no_head(0));
+        put_list(0, no_list(0));
+        // the direct table of heads is emptied with `s.heads`
+        clear(addr_of_mut!(HEAD_T) as usize, HEADP * std::mem::size_of::<HeadPlace>());
+        clear(addr_of_mut!(SUCC_M) as usize, SUCCP * std::mem::size_of::<SuccPlace>());
     }
 }
+/// The 16 GB below the nodes. The machine code takes a cell's word for a number with a sign, so what is 2^31 or more
+/// leads there. No node of the file has such a number: it is another kind of word, the program says no whatever is read,
+/// and zeroes are there (they belong to the nodes' entry of `tables`, and nothing comes between). Only the audit build
+/// asks about nodes of the engine, too, and it lets them be seen there (`map_engine_below`).
+pub const BELOW: usize = 8 << 31;
+const _: () = assert!(BELOW == E0 as usize * (std::mem::size_of::<Rec>() / NU as usize));
 /// Words that are no levels and no names, others in every entry.
 fn no_head(i: u32) -> Head {
     let mut h = Head([1 << 31 | i; 32]);
     h.0[24] = 0;
+    h.0[31] = 0;
     h
 }
+/// The same for a list: no other list has these words, no head has them, and no operation gives them (`no_level`).
+fn no_list(ls: u32) -> [u32; 8] {
+    std::array::from_fn(|j| 1 << 31 | 1 << 29 | ls << 3 | j as u32)
+}
+unsafe fn put_list(ls: u32, e: [u32; 8]) {
+    // each list has a place of its own in the rows; one that had none could not be told from another
+    if ls >> ROW_L != 0 {
+        limit("too many lists of levels")
+    }
+    for (j, x) in e.into_iter().enumerate() {
+        #[cfg(audit)]
+        super::audit::no_level_word(x, (1, ls << 3 | j as u32));
+        *WIN.add((row_list(j as u32) + ls) as usize) = x
+    }
+}
+unsafe fn put_head(i: u32, h: Head) {
+    HEADS.0[i as usize] = h;
+    put_head_win(i)
+}
+/// The rows of the record of head i, which stands in `HEADS`.
+unsafe fn put_head_win(i: u32) {
+    let h = &*(addr_of!(HEADS) as *const Head).add(i as usize);
+    for q in 0..24 {
+        #[cfg(audit)]
+        super::audit::no_level_word(h.0[q as usize], (0, i));
+        *WIN.add((row_head(q) + i) as usize) = h.0[q as usize]
+    }
+}
+/// The words of the programs.
 #[inline(always)]
-pub fn cells() -> *mut u32 {
+pub fn code() -> *mut u32 {
     addr_of_mut!(CODE) as *mut u32
 }
 #[inline(always)]
@@ -163,39 +379,48 @@ pub fn head_of(n: u32) -> &'static Head {
 // ------------------------------------------------------------------------------------------------- tables filled while
 // nodes come in
 impl Kernel {
-    /// n is a CONST of the file with levels: its list, and, when the constant is visible, the levels by slot. What has
-    /// no room is left out, and who reads it can tell: a list without an entry is read as the last one, a constant
-    /// without a stamp has 0.
+    /// n is a CONST of the file with levels: its list, and, when the constant is visible, the levels by slot. A head
+    /// that has no room is left out, and who reads it can tell: its stamp is 0. Every list has its place.
     #[inline(never)]
     pub(super) fn see_const(&mut self, n: u32) {
-        let s = st();
         let (name, ls) = (nd(n).a, nd(n).b);
+        let (mut up, mut key) = (0, 0);
+        if nd(n).c != 0 {
+            up = inf(name).up;
+            key = (up as u64) << 32 | ls as u64;
+            let e = unsafe { &*(addr_of_mut!(HEAD_T) as *mut HeadPlace).add(head_place(key)) };
+            if e.key == key && e.head != 0 {
+                // the list of this head was put before the head was entered (`see_const_slow`): no test of `s.lists`
+                unsafe { *stamp(n) = e.head };
+                return;
+            }
+        }
+        self.see_const_slow(n, ls, up, key);
+    }
+    /// The rare part of `see_const`: the list, the map of heads, a new head.
+    #[inline(never)]
+    fn see_const_slow(&mut self, n: u32, ls: u32, up: u32, key: u64) {
+        let s = st();
         if ls as usize >= s.lists.len() {
             s.lists.resize(ls as usize * 2 + 64, false)
         }
         if !s.lists[ls as usize] {
-            let mut e = [0; 8];
-            for (i, x) in e.iter_mut().enumerate() {
-                *x = 1 << 31 | (ls << 3 | i as u32) & 0x3fff_ffff
-            }
+            let mut e = no_list(ls);
             for (i, x) in e.iter_mut().enumerate() {
                 // levels stand here in normal form, as everywhere in `pair`: equal levels nearly always have equal
-                // numbers
+                // numbers. The list is asked for anew each time: `canon` may make lists, and the pool moves then
                 let Some(&l) = self.lv.list(ls).get(i) else { break };
                 let l = self.lv.canon(l);
                 if l < NOLEVEL {
                     *x = l
                 }
             }
-            if (ls as usize) < LAST {
-                unsafe { LISTS.0[ls as usize] = e }
-            }
+            unsafe { put_list(ls, e) }
             s.lists[ls as usize] = true;
         }
         if nd(n).c == 0 {
             return;
         }
-        let up = inf(name).up;
         let id = match s.heads.get(&(up, ls)) {
             Some(&i) => i,
             None => {
@@ -204,6 +429,11 @@ impl Kernel {
                 i
             }
         };
+        if id != 0 {
+            let e = unsafe { &mut *(addr_of_mut!(HEAD_T) as *mut HeadPlace).add(head_place(key)) };
+            e.key = key;
+            e.head = id;
+        }
         // 0: no stamp. A program finds no level for such a constant (`HEADS[0]` has no name in any slot), `pair_sub`
         // makes the substitution
         unsafe { *stamp(n) = id }
@@ -214,17 +444,42 @@ impl Kernel {
         if id >> HEADB != 0 {
             return 0;
         }
-        let mut h = no_head(id);
-        for i in 0..self.lv.params(up).len().min(self.lv.list(ls).len()) {
+        // the record is written where it stands (`HEADS`), then its rows
+        let h = unsafe { &mut *(addr_of_mut!(HEADS) as *mut Head).add(id as usize) };
+        *h = no_head(id);
+        let n = self.lv.params(up).len().min(self.lv.list(ls).len());
+        for i in 0..n {
+            // both lists asked for anew: `canon` and `mk` below may make levels and lists
             let (p, l) = (self.lv.params(up)[i], self.lv.list(ls)[i]);
-            // a slot for each name, the same in every list that has room for it there
-            let fresh = s.slots.len() as u32;
-            let mut q = *s.slots.entry(p).or_insert(fresh) as usize & 7;
+            // a slot for each name, the same in every list that has room for it there; the name's number finds it
+            if p as usize >= s.slots.len() {
+                longer(&mut s.slots, p as usize + 1)
+            }
+            // p < s.slots.len(): `longer` above
+            let mut v = unsafe { *s.slots.get_unchecked(p as usize) };
+            if v == 0 {
+                s.nslots += 1;
+                v = s.nslots;
+                unsafe { *s.slots.get_unchecked_mut(p as usize) = v };
+            }
+            let mut q = (v - 1) as usize & 7;
             for _ in 0..8 {
                 if h.0[8 + q] >> 31 != 0 {
                     let l = self.lv.canon(l);
-                    let su = self.lv.mk(LNode::Succ(l));
-                    let su = self.lv.canon(su);
+                    // canon(mk(Succ(l))) is the same number for the same l: the memo saves the intern and the canon
+                    let sp = unsafe {
+                        &mut *(addr_of_mut!(SUCC_M) as *mut SuccPlace)
+                            .add(_mm_crc32_u32(0, l) as usize & (SUCCP - 1))
+                    };
+                    let su = if sp.l == l && sp.su != 0 {
+                        sp.su
+                    } else {
+                        let su = self.lv.mk(LNode::Succ(l));
+                        let su = self.lv.canon(su);
+                        sp.l = l;
+                        sp.su = su;
+                        su
+                    };
                     if l >= NOLEVEL || su >= NOLEVEL {
                         return 0;
                     }
@@ -237,7 +492,7 @@ impl Kernel {
             }
         }
         h.0[24] = self.lv.sub(up, ls);
-        unsafe { HEADS.0[id as usize] = h }
+        unsafe { put_head_win(id) }
         s.nheads += 1;
         id
     }
@@ -278,84 +533,27 @@ const _: () = assert!(
         && std::mem::offset_of!(Rec, b) == 4 * B
         && std::mem::offset_of!(Rec, tag) == 28
 );
-/// The last N arguments of a spine, from the end; the node that is left.
+/// What the pair `key` = (domain << 32 | type of the argument) says about the spine f and the argument x. True: equal.
+/// False: not known.
 #[inline(always)]
-unsafe fn args_n<const N: usize>(mut e: u32, d: *mut u32) -> u32 {
-    let mut i = 0;
-    while i < N {
-        *d.add(i) = word_of(e, B);
-        e = word_of(e, A);
-        i += 1;
-    }
-    e
-}
-#[cold]
-#[inline(never)]
-unsafe fn args_long(mut e: u32, m: u32, d: *mut u32) -> u32 {
-    for i in 0..m as usize {
-        *d.add(i) = word_of(e, B);
-        e = word_of(e, A);
-    }
-    e
-}
-/// The variables of a domain: slot i holds variable `vs[i]` of the domain, which is variable x + vs[i] of the present
-/// context.
-#[inline(always)]
-unsafe fn vars_n<const N: usize>(x: u32, vs: *const u32, d: *mut u32) {
-    let mut i = 0;
-    while i < N {
-        *d.add(i) = *(addr_of!(BV) as *const u32).add((x + *vs.add(i)) as usize & (BVS - 1));
-        i += 1;
-    }
-}
-macro_rules! by_number {
-    ($m:expr, $f:ident($($a:expr),*), $long:expr) => {
-        match $m { 0 => $f::<0>($($a),*), 1 => $f::<1>($($a),*), 2 => $f::<2>($($a),*), 3 => $f::<3>($($a),*), 4 => $f::<4>($($a),*),
-            5 => $f::<5>($($a),*), 6 => $f::<6>($($a),*), 7 => $f::<7>($($a),*), 8 => $f::<8>($($a),*), 9 => $f::<9>($($a),*), 10 => $f::<10>($($a),*),
-            11 => $f::<11>($($a),*), 12 => $f::<12>($($a),*), 13 => $f::<13>($($a),*), 14 => $f::<14>($($a),*), 15 => $f::<15>($($a),*), _ => $long }
-    };
-}
-/// LV: 0 none, 1 levels and names, 2 successors too. In a context the right side's levels stand as they are.
-#[inline(always)]
-unsafe fn copy_levels<const LV: u32, const CTX: bool>(f: u32, x: u32, s: *mut u32) {
-    if LV == 0 {
-        return;
-    }
-    let one = |n: u32, d: *mut u32| {
-        let p = head_of(n) as *const Head as *const __m256i;
-        let d = d as *mut __m256i;
-        _mm256_storeu_si256(d, _mm256_load_si256(p));
-        _mm256_storeu_si256(d.add(1), _mm256_load_si256(p.add(1)));
-        if LV == 2 {
-            _mm256_storeu_si256(d.add(2), _mm256_load_si256(p.add(2)))
-        }
-    };
-    one(f, s.add(CL as usize));
-    if !CTX {
-        one(x, s.add(CL as usize + 24))
-    }
-}
-/// Eight equalities at p: true if all hold.
-#[inline(always)]
-unsafe fn same(s: *mut u32, p: *const u32) -> bool {
-    let l = _mm256_i32gather_epi32::<4>(s as *const i32, _mm256_loadu_si256(p as *const __m256i));
-    let r = _mm256_i32gather_epi32::<4>(s as *const i32, _mm256_loadu_si256(p.add(8) as *const __m256i));
-    let d = _mm256_xor_si256(l, r);
-    _mm256_testz_si256(d, d) != 0
-}
-/// What the pair `key` = (domain << 32 | type of the argument) says about the spine f and the argument: its node x, or
-/// in a context (CTX) the number of the variable + 1 and the domain's variables `vs`. True: equal. False: not known.
-#[inline(always)]
-pub unsafe fn settle<const CTX: bool>(k: &mut Kernel, key: u64, f: u32, x: u32, vs: *const u32) -> bool {
-    let yes = settle_plain::<CTX>(k, key, f, x, vs);
+pub unsafe fn settle(k: &mut Kernel, key: u64, f: u32, x: u32) -> bool {
+    let e = *program(k, key, f, x);
+    // what `pair_block` asked meanwhile belongs to other questions
     #[cfg(audit)]
-    if !CTX {
-        twin_block(k, key, f, x, yes)
+    (*addr_of_mut!(super::audit::ASKED)).clear();
+    let yes = run_plain(k, &e, f, x);
+    #[cfg(audit)]
+    {
+        let hand = k.by_hand(&e, f, x);
+        k.hand_check(&hand, yes, "the plain code", (key, f, x));
+        twin_block(k, key, f, x, yes, &hand);
     }
     yes
 }
-/// A pair met for the first time gets no program: making one costs more than the one check it would settle, which the
-/// walk makes then as any other. True: it was met before. Two pairs may share a place or a mark: a program is made
+/// Rare pairs stay on the ordinary path. Making a program costs more
+/// than a single check in many cases, which the
+/// walk performs as usual. True allows compilation. Two pairs may
+/// share a place or a mark: a program is made
 /// earlier or later then, no answer depends on it.
 #[inline(always)]
 pub unsafe fn again(key: u64) -> bool {
@@ -367,322 +565,266 @@ pub unsafe fn again(key: u64) -> bool {
     static mut MET: [u32; 1 << BITS] = [0; 1 << BITS];
     let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let p = (addr_of_mut!(MET) as *mut u32).add((h >> (64 - BITS)) as usize);
-    let mark = h as u32 | 1;
-    if *p == mark {
+    // Approximate frequency controls compilation only. A program is
+    // selected exclusively by the original full 64-bit key.
+    let mark = (h as u32 & !15) | 16;
+    let v = *p;
+    if v & !15 != mark {
+        *p = mark;
+        return false;
+    }
+    // A complex term matched against a variable can require a
+    // traversal of the whole pattern before a program is usable.
+    // Wait longer before paying that cost. This controls admission
+    // only: skipping compilation leaves the ordinary typecheck owed.
+    let a=nd((key >> 32) as u32);
+    let b=nd(key as u32);
+    let costly = (a.tag==BVAR && b.work>=6) || (b.tag==BVAR && a.work>=6);
+    let threshold = if costly { 7 } else if a.work.max(b.work)<=1 { 0 } else { 2 };
+    if v & 15 >= threshold {
         return true;
     }
-    *p = mark;
+    *p = v+1;
     false
+}
+/// The machine code has stopped at the check of f and x: all terms of its program hold. What it left is done here.
+#[inline(always)]
+pub unsafe fn left(k: &mut Kernel, why: u64, key: u64, f: u32, x: u32) -> bool {
+    let e = *place(key);
+    if e.kind & 255 == SMALL {
+        small_levels(k, &e, f, x)
+    } else {
+        rest(k, &*(e.off as usize as *const Prog), why == LIFTS)
+    }
+}
+/// Where a key goes in a table. The upper half is the seed: the lower one would fall out, `crc32` puts the seed on top
+/// of the lower half of the word before it begins.
+#[inline(always)]
+unsafe fn hash64(key: u64) -> usize {
+    _mm_crc32_u64(key >> 32, key) as usize
+}
+/// The place of (up, ls) in the direct table of heads: the high bits of the key times the golden ratio, masked to
+/// its places (the same mixing as `hash64`, without the shift of the key).
+#[inline(always)]
+fn head_place(key: u64) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - HEADP.trailing_zeros())) as usize
+}
+/// The place of a key in `CACHE`: a product of each half, as the front makes it for eight keys at once.
+#[inline(always)]
+pub unsafe fn place(key: u64) -> *mut Ent {
+    let h = ((key >> 32) as u32).wrapping_mul(KEY_X).wrapping_add((key as u32).wrapping_mul(KEY_Y));
+    (addr_of_mut!(CACHE.e) as *mut Ent).add((h >> (32 - CB)) as usize)
 }
 /// The program of a pair is made, or made again.
 #[inline(always)]
 pub unsafe fn program(k: &mut Kernel, key: u64, f: u32, x: u32) -> *const Ent {
-    let ep = (addr_of_mut!(CACHE) as *mut Ent).add(_mm_crc32_u64(0, key) as usize & ((1 << CB) - 1));
+    let ep = place(key);
     if (*ep).key != key {
-        *ep = k.pair_compile(key, f, x)
+        *ep = k.pair_compile(key, f, x);
+        FRONT.moved = 1 // it took another one's place
     }
     ep
 }
 #[inline(always)]
-unsafe fn settle_plain<const CTX: bool>(k: &mut Kernel, key: u64, f: u32, x: u32, vs: *const u32) -> bool {
-    let ep = program(k, key, f, x);
-    let s = cells();
-    let off = (*ep).off;
-    macro_rules! arm {
-        ($da:literal, $db:literal, $lv:literal) => {{
-            args_n::<$da>(f, s.add(CA as usize));
-            if CTX {
-                vars_n::<$db>(x, vs, s.add(CX as usize))
-            } else {
-                args_n::<$db>(x, s.add(CX as usize));
-            }
-            copy_levels::<$lv, CTX>(f, x, s);
-            let o = s.add((off & OFF) as usize);
-            same(s, o.add(2)) || $lv != 0 && by_levels(k, o.add(2), 0, *o.add(1) & 0xffff)
-        }};
-    }
-    macro_rules! arms { ($($n:literal $da:literal $db:literal $lv:literal),*) => { match (*ep).kind { 0 => false, 1 => true, $($n => arm!($da, $db, $lv),)* 2 => general::<CTX>(k, off, f, x, vs), _ => no_kind() } } }
-    arms!(3 0 0 0, 4 0 1 0, 5 0 2 0, 6 0 3 0, 7 0 4 0, 8 1 0 0, 9 1 1 0, 10 1 2 0, 11 1 3 0, 12 1 4 0, 13 2 0 0, 14 2 1 0, 15 2 2 0, 16 2 3 0, 17 2 4 0, 18 3 0 0, 19 3 1 0, 20 3 2 0, 21 3 3 0, 22 3 4 0, 23 4 0 0, 24 4 1 0, 25 4 2 0, 26 4 3 0, 27 4 4 0,
-        28 0 0 1, 29 0 1 1, 30 0 2 1, 31 0 3 1, 32 0 4 1, 33 1 0 1, 34 1 1 1, 35 1 2 1, 36 1 3 1, 37 1 4 1, 38 2 0 1, 39 2 1 1, 40 2 2 1, 41 2 3 1, 42 2 4 1, 43 3 0 1, 44 3 1 1, 45 3 2 1, 46 3 3 1, 47 3 4 1, 48 4 0 1, 49 4 1 1, 50 4 2 1, 51 4 3 1, 52 4 4 1,
-        53 0 0 2, 54 0 1 2, 55 0 2 2, 56 0 3 2, 57 0 4 2, 58 1 0 2, 59 1 1 2, 60 1 2 2, 61 1 3 2, 62 1 4 2, 63 2 0 2, 64 2 1 2, 65 2 2 2, 66 2 3 2, 67 2 4 2, 68 3 0 2, 69 3 1 2, 70 3 2 2, 71 3 3 2, 72 3 4 2, 73 4 0 2, 74 4 1 2, 75 4 2 2, 76 4 3 2, 77 4 4 2)
+unsafe fn cell(i: u32) -> u32 {
+    *WIN.add(i as usize)
 }
-/// `pair_compile` makes no other kinds than 0 to 77.
+/// The word at (cell b) + o of the window.
 #[inline(always)]
-unsafe fn no_kind() -> bool {
-    #[cfg(any(audit, tiny))]
-    limit("AUDIT: pair: a program of no kind");
-    #[cfg(not(any(audit, tiny)))]
-    std::hint::unreachable_unchecked()
+unsafe fn level_at(b: u16, o: u32) -> u32 {
+    *WIN.add(cell(b as u32).wrapping_add(o) as usize)
 }
-/// Any other program. Header: left depth, right depth, fetches, blocks (a byte each); term equalities (16 bits),
-/// specials, level operations. The machine code of `pair_run.rs` answers, or it says how far it came and `finish` goes
-/// on, or the plain twin runs from the start.
+/// The word a control of `vpshufb` brings from w.
 #[inline(always)]
-unsafe fn general<const CTX: bool>(k: &mut Kernel, off: u32, f: u32, x: u32, vs: *const u32) -> bool {
-    let o = cells().add((off & OFF) as usize);
-    // without a context only what `lke_pair_block` leaves comes here, and the audit
-    if !CTX {
-        let d = fetch_plain::<CTX>(off, f, x, vs);
-        return finish(k, o, d, false);
-    }
-    let r = lke_pair_run_ctx(f as u64, x as u64, o, off, vs);
-    #[cfg(audit)]
-    if super::audit::TWINS || !k.audit_skip() {
-        twins::<CTX>(k, off, f, x, vs, r)
-    }
-    if r < BAIL {
-        return r != 0;
-    }
-    if r == BAIL {
-        let d = fetch_plain::<CTX>(off, f, x, vs);
-        return finish(k, o, d, false);
-    }
-    finish(k, o, (r & !3) as *mut u32, r & 1 != 0)
-}
-/// Both ways to run a program leave the same cells and give the same answer.
-#[cfg(audit)]
-unsafe fn twins<const CTX: bool>(k: &mut Kernel, off: u32, f: u32, x: u32, vs: *const u32, r: u64) {
-    let s = cells();
-    let o = s.add((off & OFF) as usize);
-    let was: [u32; CEND as usize] = std::ptr::read(s as *const _);
-    let d = fetch_plain::<CTX>(off, f, x, vs);
-    let n = d.offset_from(s) as usize;
-    // behind these cells the machine code has written the results of level operations
-    let now = std::slice::from_raw_parts(s, n);
-    if r == 1 || r > BAIL {
-        if r > BAIL && r & 1 == 0 && r as *mut u32 != d {
-            limit("AUDIT: pair: the machine code stopped at another cell")
-        }
-        // cells between the parts hold what earlier runs left, the same for both
-        if was[..n] != *now {
-            limit("AUDIT: pair: the machine code left other cells")
-        }
-    }
-    if r != BAIL {
-        let yes = finish(k, o, d, false);
-        if r < BAIL && yes != (r == 1) {
-            limit("AUDIT: pair: the machine code gives another answer")
-        }
-        if r & 1 != 0 && r > BAIL && yes != finish(k, o, d, true) {
-            limit("AUDIT: pair: the machine code gives other blocks")
-        }
-    }
-    std::ptr::copy_nonoverlapping(was.as_ptr(), s, CEND as usize);
-}
-/// The question that the plain code answered with `yes`, asked of the machine code: it goes through one node made for
-/// that, `f x` with the domain and the type of `key` as td. So the judge's wrong questions, for which the file has no
-/// node, reach every shape of a program there, too.
-#[cfg(audit)]
-pub unsafe fn twin_block(k: &mut Kernel, key: u64, f: u32, x: u32, yes: bool) {
-    if key as u32 & 3 != 0 {
-        return;
-    }
-    let id = |i: u32| id_of(number_of(E0) * 2 - 8 + i); // behind every node of the engine
-    let node = |i: u32| &mut *rec(id(i));
-    *node(1) = Rec { tag: PI, a: (key >> 32) as u32, ..Default::default() };
-    *node(2) = Rec { c: id(1), ..*nd(f) };
-    *node(3) = Rec { c: key as u32, tag: APP, flags: F_TD | F_OK, ..*nd(x) };
-    if nd(x).tag == CONST {
-        node(3).tag = CONST
-    }
-    *node(4) = Rec { tag: APP, a: id(2), b: id(3), c: 1, ..Default::default() };
-    let r = lke_pair_block(rec(id(5)), -32);
-    let said = match r.at as u64 & 7 {
-        END => node(4).flags & F_ARG != 0,
-        REST => finish(k, (r.rest >> 32) as *const u32, (r.rest & 0xffff_fffc) as *mut u32, r.rest & 1 != 0),
-        BAIL => yes,
-        _ => limit("AUDIT: pair: the machine code does not find the program"),
-    };
-    if said != yes {
-        limit(&format!("AUDIT: pair: the machine code says {said}, the plain code {yes}: key {key:x} f {f} x {x}"))
-    }
-    // Another key's program lies at the same place, one that says yes to everything: the machine code must not take it.
-    // No file shows that: in what is well typed the answer to every question would be yes anyway.
-    let ep = &mut *(addr_of_mut!(CACHE) as *mut Ent).add(_mm_crc32_u64(0, key) as usize & ((1 << CB) - 1));
-    let mine = *ep;
-    for other in [key ^ 1, key ^ 1 << 32, key ^ 1 << 63] {
-        *ep = Ent { key: other, off: 0, kind: 1 };
-        node(4).flags = 0;
-        if lke_pair_block(rec(id(5)), -32).at as u64 & 7 != MISS {
-            limit("AUDIT: pair: the machine code takes the program of another key")
-        }
-    }
-    *ep = mine;
-    // The same for the result of its first level operation: what stands for another one there is as good as nothing.
-    let s = cells();
-    let o = s.add((mine.off & OFF) as usize);
-    if mine.kind != 2 || *o.add(1) >> 24 == 0 {
-        return;
-    }
-    let (w, y) = (*o.add(2 + (*o >> 16 & 255) as usize), *o.add(3 + (*o >> 16 & 255) as usize));
-    let op = (*s.add((w & OFF) as usize) as u64) << 32 | (w >> 28 << 28) as u64 ^ *s.add(y as usize) as u64;
-    let z = &mut *(addr_of_mut!(OPS) as *mut LOp).add(_mm_crc32_u64(0, op) as usize & ((1 << OPB) - 1));
-    let mine = *z;
-    let mut none = None;
-    for other in [0, op ^ 1, op ^ 1 << 32, op ^ 1 << 63] {
-        *z = LOp { key: other, r: 0, z: 0 };
-        node(4).flags = 0;
-        let r = lke_pair_block(rec(id(5)), -32);
-        if *none.get_or_insert((r.at, r.rest)) != (r.at, r.rest) {
-            limit("AUDIT: pair: the machine code takes the result of another level operation")
-        }
-    }
-    *z = mine;
-}
-/// The arguments of both spines, the levels of the heads and the inner spines go to their cells: the next free cell.
-#[inline(never)]
-unsafe fn fetch_plain<const CTX: bool>(off: u32, f: u32, x: u32, vs: *const u32) -> *mut u32 {
-    let s = cells();
-    let o = s.add((off & OFF) as usize);
-    let h = *o;
-    let (da, db) = (h & 255, h >> 8 & 255);
-    by_number!(da, args_n(f, s.add(CA as usize)), args_long(f, da, s.add(CA as usize)));
-    if CTX {
-        by_number!(
-            db,
-            vars_n(x, vs, s.add(CX as usize)),
-            for i in 0..db as usize {
-                *s.add(CX as usize + i) = BV.0[(x + *vs.add(i)) as usize & (BVS - 1)]
-            }
-        )
+unsafe fn brought(w: *const u32, c: u32) -> u32 {
+    if c == NO_BYTES {
+        0
     } else {
-        by_number!(db, args_n(x, s.add(CX as usize)), args_long(x, db, s.add(CX as usize)));
+        *w.add((c as u8 / 4) as usize)
     }
-    if off & F_LV != 0 {
-        copy_levels::<2, CTX>(f, x, s)
+}
+/// The plain twin of the machine code in `pair_run.rs`: one program for f and x, from the start. The audit asks it, and
+/// `pair_node`.
+#[inline(never)]
+pub unsafe fn run_plain(k: &mut Kernel, e: &Ent, f: u32, x: u32) -> bool {
+    match e.kind & 255 {
+        0 => return false,
+        1 => return true,
+        SMALL => return small_plain(k, e, f, x),
+        _ => {}
     }
-    let mut p = o.add(2) as *const u32;
-    let mut d = s.add(CN as usize);
-    let pe = p.add((h >> 16 & 255) as usize);
-    while p != pe {
-        let w = *p;
-        p = p.add(1);
-        let n = *s.add((w & 0xffff) as usize);
-        *d = word_of(n, 7) & SIG;
-        let a = d.add(2);
-        macro_rules! plain {
-            ($m:literal) => {{
-                *d.add(1) = args_n::<$m>(n, a);
-                d = d.add(2 + $m)
-            }};
+    let o = &*(e.off as usize as *const Prog);
+    for (i, w) in [word_of(f, A), word_of(f, B), word_of(x, A), word_of(x, B)].into_iter().enumerate() {
+        *WIN.add(i) = w
+    }
+    for t in 1..=o.layers as usize {
+        let from = &*(e.off as usize as *const [u16; 4]).sub(o.layers as usize + 1 - t);
+        for (i, &c) in from.iter().enumerate() {
+            let n = cell(c as u32);
+            let to = WIN.add(8 * t + 2 * i);
+            *to = word_of(n, A);
+            *to.add(1) = word_of(n, B);
         }
-        macro_rules! head {
-            ($m:literal) => {{
-                let e = args_n::<$m>(n, a);
-                d = levels_at(e, d, $m)
-            }};
-        }
-        // number of arguments, + 16: the end is a constant with levels; 32: a sort
-        match w >> 16 {
-            0 => plain!(0),
-            1 => plain!(1),
-            2 => plain!(2),
-            3 => plain!(3),
-            4 => plain!(4),
-            5 => plain!(5),
-            6 => plain!(6),
-            7 => plain!(7),
-            8 => plain!(8),
-            9 => plain!(9),
-            10 => plain!(10),
-            11 => plain!(11),
-            12 => plain!(12),
-            13 => plain!(13),
-            14 => plain!(14),
-            15 => plain!(15),
-            16 => head!(0),
-            17 => head!(1),
-            18 => head!(2),
-            19 => head!(3),
-            20 => head!(4),
-            21 => head!(5),
-            22 => head!(6),
-            23 => head!(7),
-            24 => head!(8),
-            25 => head!(9),
-            26 => head!(10),
-            27 => head!(11),
-            28 => head!(12),
-            29 => head!(13),
-            30 => head!(14),
-            31 => head!(15),
-            32 => {
-                *d.add(1) = word_of(n, A);
-                d = d.add(2)
+    }
+    if !terms_plain(o) {
+        return false;
+    }
+    *WIN.add(C_HEAD as usize) = *stamp(nd(f).head);
+    // a sort or a literal has no levels to read, and no program asks for them
+    *WIN.add(C_HEAD as usize + 1) = *stamp(nd(x).head);
+    rest(k, o, false)
+}
+unsafe fn terms_plain(o: &Prog) -> bool {
+    let p = (o as *const Prog).add(1) as *const Consts;
+    for i in 0..(o.s + o.k) as usize {
+        let b = &*p.add(i);
+        for j in 0..8 {
+            let w = cell(b.at[j] as u32);
+            if (if i < o.s as usize { word_of(w, 7) & SIG } else { w }) != b.is[j] {
+                return false;
             }
-            w => {
-                // long: 64 + 2 m + (with levels)
-                let m = (w - 64) >> 1;
-                let e = args_long(n, m, a);
-                if w & 1 != 0 {
-                    d = levels_at(e, d, m as usize)
-                } else {
-                    *d.add(1) = e;
-                    d = d.add(2 + m as usize)
+        }
+    }
+    let p = p.add((o.s + o.k) as usize) as *const Pairs;
+    for i in 0..(o.c + o.o) as usize {
+        let b = &*p.add(i);
+        for j in 0..8 {
+            let (l, r) = (cell(b.l[j] as u32), cell(b.r[j] as u32));
+            let same = if i < o.c as usize {
+                l ^ r ^ b.is[j] == 0
+            } else {
+                let l = word_of(l, 7) & SIG;
+                l == (word_of(r, 7) & SIG_N).wrapping_add(b.is[j]) && l != SIG_FULL
+            };
+            if !same {
+                return false;
+            }
+        }
+    }
+    true
+}
+/// What is left of a program when its terms hold: the levels, then the lifted terms. The machine code comes here when a
+/// level operation or a lifted term is not in its table, or when two levels differ: other numbers may be equal levels.
+/// lifts: the levels hold already.
+#[inline(never)]
+pub unsafe fn rest(k: &mut Kernel, o: &Prog, lifts: bool) -> bool {
+    if !lifts {
+        let made = o.levels as usize as *const LevelOp;
+        for i in 0..o.ops as usize {
+            let m = &*made.add(i);
+            let (x, y) = (level_at(m.bx, m.ox) ^ m.cx, level_at(m.by, m.oy) ^ m.cy & OFF);
+            *WIN.add(m.to as usize) = level_op(k, x, m.cy >> 28, y)
+        }
+        let p = made.add(o.ops as usize) as *const Levels8;
+        for i in 0..o.lv as usize {
+            let b = &*p.add(i);
+            for j in 0..8 {
+                let l = level_at(b.l[j], b.ol[j]);
+                // the right side is a place or a constant, so r is the number of a level, not of two mixed ones
+                let right = *WIN.add((brought(WIN.add(C_HEAD as usize), b.r[j]) + b.or[j]) as usize);
+                // (`each_equality` sets the highest bit)
+                if COUNT && right != 0 && b.is[j] << 1 != 0 {
+                    panic!("AUDIT: pair: an equality of levels with a constant between two places")
+                }
+                let r = right ^ b.is[j];
+                if l != r && (is_name(b.ol[j]) || !same_level(k, l, r)) {
+                    return false;
                 }
             }
         }
     }
-    d
+    lifted(o)
 }
-/// What is left of a program when its fetches are done; d: the next free cell. blocks: the level operations are done
-/// and all blocks hold.
-#[inline(never)]
-pub unsafe fn finish(k: &mut Kernel, o: *const u32, mut d: *mut u32, blocks: bool) -> bool {
-    let s = cells();
-    let (h, h2) = (*o, *o.add(1));
-    let mut p = o.add(2 + (h >> 16 & 255) as usize);
-    if blocks {
-        return specials(p.add(2 * (h2 >> 24) as usize + 16 * (h >> 24) as usize), h2 >> 16 & 255);
-    }
-    for _ in 0..h2 >> 24 {
-        let (w, y) = (*p, *p.add(1));
-        p = p.add(2);
-        *d = level_op(k, *s.add((w & OFF) as usize), w >> 28, *s.add(y as usize));
-        d = d.add(1);
-    }
-    let first = p;
-    let pe = p.add(16 * (h >> 24) as usize);
-    while p != pe {
-        if !same(s, p) {
-            let (done, terms) = (p.offset_from(first) as u32 / 2, h2 & 0xffff);
-            if terms >= (h >> 24) * 8 || !by_levels(k, p, pe.offset_from(p) as u32 / 16 - 1, terms.saturating_sub(done))
-            {
-                return false;
-            }
-            p = pe;
-            break;
-        }
-        p = p.add(16);
-    }
-    h2 >> 16 & 255 == 0 || specials(p, h2 >> 16 & 255)
-}
+/// Is this the row of a slot's name? A name is the one asked for or it is not: that its number is one of a level says
+/// nothing.
 #[inline(always)]
-unsafe fn levels_at(e: u32, d: *mut u32, m: usize) -> *mut u32 {
-    // The word is a constant's name. Any other head (a lambda, a variable, a projection) has a number of another kind
-    // there, which a file can make equal to a name: it gives its own number instead, with a bit that no name has (names
-    // are below 2^26).
-    *d.add(1) = if word_of(e, 7) as u8 == CONST { word_of(e, A) } else { 1 << 31 | number_of(e) };
-    let l = (addr_of!(LISTS) as *const __m256i).add((word_of(e, B) as usize).min(LAST));
-    _mm256_storeu_si256(d.add(2 + m) as *mut __m256i, _mm256_load_si256(l));
-    d.add(10 + m)
+fn is_name(row: u32) -> bool {
+    (row_head(8)..row_head(16)).contains(&row)
+}
+pub const OFF: u32 = (1 << 28) - 1;
+/// Different words that may be equal levels.
+#[cold]
+#[inline(never)]
+unsafe fn same_level(k: &mut Kernel, l: u32, r: u32) -> bool {
+    if l >= NOLEVEL || r >= NOLEVEL {
+        return false;
+    }
+    #[cfg(audit)]
+    (*addr_of_mut!(super::audit::ASKED)).push((l, r));
+    if !k.lv.eq(l, r) {
+        return false;
+    }
+    if COUNT {
+        st().st.by_level += 1
+    }
+    true
+}
+unsafe fn small_plain(k: &mut Kernel, e: &Ent, f: u32, x: u32) -> bool {
+    let o = &*(e.off as usize as *const Small);
+    let args = |mut n: u32, m: u32| {
+        let mut a = [0; 15];
+        for i in 0..m as usize {
+            a[i] = word_of(n, B);
+            n = word_of(n, A)
+        }
+        a
+    };
+    let (a, b) = (args(f, e.kind >> 8 & 15), args(x, e.kind >> 12 & 15));
+    for i in 0..4 {
+        if brought(a.as_ptr(), o.f[i]) ^ brought(b.as_ptr(), o.x[i]) ^ o.is[i] != 0 {
+            return false;
+        }
+    }
+    small_levels(k, e, f, x)
+}
+/// The levels of a small program whose terms hold.
+#[inline(never)]
+pub unsafe fn small_levels(k: &mut Kernel, e: &Ent, f: u32, x: u32) -> bool {
+    if e.kind >> 16 & 1 == 0 {
+        return true;
+    }
+    let o = &*(e.off as usize as *const Small);
+    let (hf, hx) = (head_of(f), head_of(x));
+    for i in 0..8 {
+        // a constant is the level of the side that has no word here; word 31 of a head is 0
+        if COUNT && o.lis[i] << 1 != 0 && o.lf[i] != 31 && o.lx[i] != 31 {
+            panic!("AUDIT: pair: a small program with a constant between two places")
+        }
+        let (l, r) = if o.lf[i] == 31 {
+            (o.lis[i], hx.0[o.lx[i] as usize])
+        } else {
+            (hf.0[o.lf[i] as usize], hx.0[o.lx[i] as usize] ^ o.lis[i])
+        };
+        if l != r && (o.lf[i] / 8 == 1 || o.lx[i] / 8 == 1 || !same_level(k, l, r)) {
+            return false;
+        }
+    }
+    true
+}
+/// The place of a level operation in `OPS`: (level, its number | operation).
+#[inline(always)]
+unsafe fn op_place(key: u64) -> *mut LOp {
+    let h = hash64(key);
+    (addr_of_mut!(OPS) as *mut LOp).add(h >> 4 & ((1 << OPB) - 1))
 }
 /// Successor (1), max (2), imax (3) of levels, in the form `Levels::mk` gives them; what is no level gives no level.
 #[inline(always)]
 unsafe fn level_op(k: &mut Kernel, x: u32, op: u32, y: u32) -> u32 {
     let key = (x as u64) << 32 | (op << 28) as u64 ^ y as u64;
-    let z = &*(addr_of!(OPS) as *const LOp).add(_mm_crc32_u64(0, key) as usize & ((1 << OPB) - 1));
+    let z = &*op_place(key);
     if z.key == key {
         z.r
     } else {
         level_op2(k, x, op, y)
     }
 }
-/// Not a level, and not equal to any other word of the check that runs.
+/// Not a level, and not equal to any other word of the check that runs: a check has 1,024 cells at most, the count starts
+/// again after more.
 unsafe fn no_level() -> u32 {
+    const LAST: u32 = if TINY { 0x7ff } else { 0x3fff_ffff };
     static mut N: u32 = 0;
     N = N.wrapping_add(1);
-    1 << 31 | 1 << 30 | N & 0x3fff_ffff
+    1 << 31 | 1 << 30 | N & LAST
 }
 #[cold]
 #[inline(never)]
@@ -705,72 +847,29 @@ unsafe fn level_op2(k: &mut Kernel, x: u32, op: u32, y: u32) -> u32 {
         return no_level();
     }
     let key = (x as u64) << 32 | (op << 28) as u64 ^ y as u64;
-    *(addr_of_mut!(OPS) as *mut LOp).add(_mm_crc32_u64(0, key) as usize & ((1 << OPB) - 1)) = LOp { key, r, z: 0 };
+    *op_place(key) = LOp { key, r, z: 0 };
     r
 }
-/// Which of the eight equalities at p do not hold, a bit each.
 #[inline(always)]
-unsafe fn differ(s: *mut u32, p: *const u32) -> u32 {
-    let l = _mm256_i32gather_epi32::<4>(s as *const i32, _mm256_loadu_si256(p as *const __m256i));
-    let r = _mm256_i32gather_epi32::<4>(s as *const i32, _mm256_loadu_si256(p.add(8) as *const __m256i));
-    !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(l, r))) as u32 & 255
+unsafe fn lift_place(key: u64, by: u32) -> *mut (u64, u64) {
+    (addr_of_mut!(LIFT) as *mut (u64, u64)).add(_mm_crc32_u64(by as u64, key) as usize & ((1 << LIFTB) - 1))
 }
-/// The block at p failed; it and the `more` blocks behind it are left. The first `terms` equalities, counted from p,
-/// must hold as they are; the others are between levels, and different ids of levels may be equal levels. True:
-/// everything holds. The cells are still those of the run.
-#[cold]
+/// The node in one cell is the node in another one, read `by` binders further in. All terms of the program hold, so both
+/// cells have nodes.
 #[inline(never)]
-unsafe fn by_levels(k: &mut Kernel, mut p: *const u32, more: u32, mut terms: u32) -> bool {
-    let s = cells();
-    let end = p.add(16 * (more as usize + 1));
-    while p != end {
-        let mut m = differ(s, p);
-        if m & ((1 << terms.min(8)) - 1) != 0 {
-            return false;
-        }
-        while m != 0 {
-            let i = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let (l, r) = (*s.add(*p.add(i) as usize), *s.add(*p.add(i + 8) as usize));
-            if l >= NOLEVEL || r >= NOLEVEL || !k.lv.eq(l, r) {
-                return false;
-            }
-        }
-        terms = terms.saturating_sub(8);
-        p = p.add(16);
-    }
-    if COUNT {
-        st().st.by_level += 1
-    }
-    true
-}
-/// Below e binders of an inner term. (0, c, v, e): the node in cell c is the node in cell v lifted by e. (1, c, v, m):
-/// the node in c is the one in v with m more arguments, as far as kind and number go. These stand first: only then is
-/// every cell known to hold a node.
-#[inline(never)]
-unsafe fn specials(mut p: *const u32, n: u32) -> bool {
-    let s = cells();
-    for _ in 0..n {
-        let (what, c, v, e) = (*p, *p.add(1), *p.add(2), *p.add(3));
-        p = p.add(4);
-        let (x, v) = (*s.add(c as usize), *s.add(v as usize));
-        let (rx, rv) = (nd(x), nd(v));
-        if what == 1 {
-            if rx.tag != APP || rx.nargs == crate::heap::NARGS_MAX || rx.nargs as u32 != rv.nargs as u32 + e {
-                return false;
-            }
-            continue;
-        }
-        if rv.range == 0 {
+unsafe fn lifted(o: &Prog) -> bool {
+    let p = o.lifts as usize as *const Lifted;
+    for i in 0..o.nlifts as usize {
+        let (x, v, e) = (cell((*p.add(i)).x as u32), cell((*p.add(i)).v as u32), (*p.add(i)).by);
+        if nd(v).range == 0 {
             if x != v {
                 return false;
             }
             continue;
         }
         let key = (x as u64) << 32 | v as u64;
-        let z = &mut *(addr_of_mut!(LIFT) as *mut (u64, u64))
-            .add(_mm_crc32_u64(e as u64, key) as usize & ((1 << LIFTB) - 1));
-        if z.0 != key || z.1 != e as u64 {
+        let z = &mut *lift_place(key, e);
+        if *z != (key, e as u64) {
             if !lift_eq(x, v, e) {
                 return false;
             }
@@ -781,6 +880,39 @@ unsafe fn specials(mut p: *const u32, n: u32) -> bool {
     }
     true
 }
+/// Is c the node t with its variables, all of them from d on, read `by` further in (modulo 2^32)? Two nodes of one shape are
+/// the same tree, and the i-th variable of one stands where the i-th of the other does; so the answer is yes when the masks
+/// are the same but for the shift. The masks are exact without F_WIDE, so other masks are a no. None: not known, the
+/// trees have to be walked.
+#[inline(always)]
+pub unsafe fn shifted(c: u32, t: u32, by: u32, d: u32) -> Option<bool> {
+    if !is_file(c) || !is_file(t) {
+        return None;
+    }
+    let (r, s) = (nd(c), nd(t));
+    if (r.flags | s.flags) & F_WIDE != 0 || d > 63 {
+        return None;
+    }
+    let (m, k) = (s.mask, (by as i32).unsigned_abs());
+    if k > 63 {
+        return Some(false);
+    }
+    let (there, back) = if by as i32 >= 0 { (m << k, m << k >> k) } else { (m >> k, m >> k << k) };
+    if there != r.mask || back != m || m & ((1 << d) - 1) != 0 {
+        return Some(false);
+    }
+    if m == 0 {
+        return Some(c == t);
+    }
+    // `one_shape` takes no variable: it would give one a word of its own for good, and no shape above it would match again
+    if r.tag != s.tag || r.tag == BVAR {
+        return Some(r.tag == s.tag);
+    }
+    if m.count_ones() > crate::shape::VARS || !crate::shape::one_shape(c, t, BEGUN) {
+        return None;
+    }
+    Some(true)
+}
 /// Is n the term v with every loose variable raised by e (from 1)? No: no, or too much work.
 ///
 /// The same pairs come again and again, inside one comparison and in later ones, so pairs of arguments go into `LIFT`
@@ -790,6 +922,9 @@ unsafe fn specials(mut p: *const u32, n: u32) -> bool {
 unsafe fn lift_eq(n: u32, v: u32, e: u32) -> bool {
     if COUNT {
         st().st.lifts += 1
+    }
+    if let Some(yes) = shifted(n, v, e, 0) {
+        return yes;
     }
     let mut made = Made { slots: [std::mem::MaybeUninit::uninit(); 128], n: 0 };
     // nodes of the engine die, and their numbers are given out again: nothing is kept of them. Below a node of the file
@@ -900,6 +1035,161 @@ unsafe fn lift_go<const KEEP: bool>(mut n: u32, mut v: u32, e: u32, made: &mut M
         }
     }
 }
+/// The question that the plain code answered with `yes`, asked of the machine code: it goes through one node made for
+/// that, `f x` with the domain and the type of `key` as td. So the judge's wrong questions, for which the file has no
+/// node, reach every shape of a program there, too.
+#[cfg(audit)]
+unsafe fn machine(k: &mut Kernel, key: u64, f: u32, x: u32) -> Option<bool> {
+    let id = |i: u32| id_of(number_of(E0) * 2 - 8 + i); // behind every node of the engine
+    let node = |i: u32| &mut *rec(id(i));
+    *node(1) = Rec { tag: PI, a: (key >> 32) as u32, ..Default::default() };
+    *node(2) = Rec { c: id(1), ..*nd(f) };
+    // a sort or a literal has no head whose levels are kept, and no td: these pairs are for the plain code alone in a run
+    let bare = nd(x).tag != APP && nd(x).tag != CONST;
+    let (tag, head) = if bare { (APP, 0) } else { (nd(x).tag, nd(x).head) };
+    *node(3) = Rec { c: key as u32, tag, head, flags: F_TD | F_OK, ..*nd(x) };
+    *node(4) = Rec { tag: APP, a: id(2), b: id(3), c: 1, ..Default::default() };
+    let why = lke_pair_block(rec(id(5)), -32, std::ptr::null_mut()) as u64 & 7;
+    // the front of the run that is at work outside is gone
+    FRONT.moved = 1;
+    match why {
+        END => Some(node(4).flags & F_ARG != 0),
+        MISS => None,
+        OTHER => limit("AUDIT: pair: the machine code does not settle an application"),
+        why => Some(left(k, why, key, f, x)),
+    }
+}
+#[cfg(audit)]
+unsafe fn twin_block(k: &mut Kernel, key: u64, f: u32, x: u32, yes: bool, hand: &super::audit::Hand) {
+    if key as u32 & 3 != 0 {
+        return;
+    }
+    let e = &mut *place(key);
+    let mine = *e;
+    let general = mine.kind & 255 == GENERAL;
+    let brought = if general { 8 * ((*(mine.off as usize as *const Prog)).layers as usize + 1) } else { 0 };
+    // the heads' numbers have their cells in layer 0, and only a program that reads levels has them there
+    let places = || (0..brought).filter(|i| i / 8 != 0 || i % 8 < 4).map(|i| WIN.add(i));
+    let cells = || places().map(|p| *p).collect::<Vec<_>>();
+    let by_plain = cells();
+    // plain's words do not stay for the machine code: what it forgets to read is another word then. Cell `C_ZERO` is 0 for all
+    if general {
+        (0..CEND).filter(|&i| i != C_ZERO as usize).for_each(|i| *WIN.add(i) = 1 << 31 | 1 << 28 | i as u32)
+    }
+    let said = machine(k, key, f, x);
+    k.hand_check(hand, said == Some(true), "the machine code", (key, f, x));
+    if said != Some(yes) {
+        limit(&format!("AUDIT: pair: the machine code says {said:?}, the plain code {yes}: key {key:x} f {f} x {x}"))
+    }
+    let by_machine = cells();
+    if by_plain != by_machine {
+        // A word that is no node may be the number of a node that `machine` makes: the plain code has read there what the
+        // question before this one left. So it is asked again, with the same nodes in their places and its own words in the
+        // cells: a cell that it does not write is compared as before.
+        places().zip(&by_plain).for_each(|(p, w)| *p = *w);
+        let again = run_plain(k, &mine, f, x);
+        if again != yes || by_machine != cells() {
+            limit(&format!("AUDIT: pair: the machine code brings other words: key {key:x} f {f} x {x}"))
+        }
+    }
+    // Another key's program lies at the same place, one that says yes to everything: the machine code must not take it.
+    // No file shows that: in what is well typed the answer to every question would be yes anyway.
+    for other in [key ^ 1, key ^ 1 << 32, key ^ 1 << 63] {
+        *e = Ent { key: other, run: LKE_PAIR_WAYS[0], off: 0, kind: 1 };
+        if machine(k, key, f, x).is_some() {
+            limit("AUDIT: pair: the machine code takes the program of another key")
+        }
+    }
+    *e = mine;
+    if yes && mine.kind & 255 >= GENERAL && mine.kind >> 31 == 0 {
+        e.kind |= 1 << 31;
+        each_equality(k, key, f, x)
+    }
+    if !general || !yes {
+        return;
+    }
+    // The same for the results of level operations and for lifted terms that are kept: what stands for another one there
+    // is as good as nothing, and something else is there afterwards.
+    let o = &*(mine.off as usize as *const Prog);
+    if o.ops != 0 {
+        let m = &*(o.levels as usize as *const LevelOp);
+        let op = (((level_at(m.bx, m.ox) ^ m.cx) as u64) << 32) | (level_at(m.by, m.oy) ^ m.cy) as u64;
+        let z = &mut *op_place(op);
+        let mine = *z;
+        for other in [0, op ^ 1, op ^ 1 << 32, op ^ 1 << 63] {
+            *z = LOp { key: other, r: 0, z: 0 };
+            if machine(k, key, f, x) != Some(true) || z.key == other {
+                limit("AUDIT: pair: the machine code takes the result of another level operation")
+            }
+        }
+        *z = mine;
+    }
+    for i in 0..o.nlifts as usize {
+        let m = &*(o.lifts as usize as *const Lifted).add(i);
+        let (x1, v) = (cell(m.x as u32), cell(m.v as u32));
+        let key1 = (x1 as u64) << 32 | v as u64;
+        if nd(v).range == 0 || !is_file(x1) || !is_file(v) {
+            continue;
+        }
+        let z = &mut *lift_place(key1, m.by);
+        for other in [(0, 0), (key1 ^ 1, m.by as u64), (key1 ^ 1 << 32, m.by as u64), (key1, m.by as u64 + 1)] {
+            *z = other;
+            if machine(k, key, f, x) != Some(true) || *z == other {
+                limit("AUDIT: pair: the machine code takes another lifted term")
+            }
+        }
+    }
+}
+/// A program that said yes, once for each program: every one of its equalities is made wrong, one at a time, and the
+/// answer must be no. So none is left out, whatever way the machine code takes through the blocks.
+#[cfg(audit)]
+unsafe fn each_equality(k: &mut Kernel, key: u64, f: u32, x: u32) {
+    let e = *place(key);
+    let mut words: Vec<*mut u32> = vec![];
+    if e.kind & 255 == SMALL {
+        let o = &mut *(e.off as usize as *mut Small);
+        if e.kind >> 8 & 255 != 0 {
+            words.extend(o.is.iter_mut().map(|w| w as *mut u32))
+        }
+        if e.kind >> 16 & 1 != 0 {
+            words.extend(o.lis.iter_mut().map(|w| w as *mut u32))
+        }
+    } else {
+        let o = &*(e.off as usize as *const Prog);
+        let mut p = (o as *const Prog).add(1) as *mut u32;
+        for (n, before, size) in [(o.s + o.k, 4, 12), (o.c + o.o, 8, 16)] {
+            for _ in 0..n {
+                words.extend((0..8).map(|j| p.add(before + j)));
+                p = p.add(size)
+            }
+        }
+        let p = (o.levels as usize as *mut LevelOp).add(o.ops as usize) as *mut Levels8;
+        for i in 0..o.lv as usize {
+            words.extend((*p.add(i)).is.iter_mut().map(|w| w as *mut u32))
+        }
+        for i in 0..o.nlifts as usize {
+            let z = &mut *(o.lifts as usize as *mut Lifted).add(i);
+            if nd(cell(z.v as u32)).range != 0 {
+                words.push(&mut z.by)
+            }
+        }
+    }
+    let right = k.by_hand(&e, f, x);
+    for w in words {
+        *w ^= 1 << 31;
+        // a level with this bit is none, and nothing is lifted so far
+        let (said, plain) = (machine(k, key, f, x), run_plain(k, &e, f, x));
+        let mut hand = k.by_hand(&e, f, x);
+        // by hand a slot is found by its name, so with a wrong name it has no level; the run reads the place, may ask
+        // about the level there, and says no for the name. So the right program's levels count, too
+        hand.levels.extend(&right.levels);
+        k.hand_check(&hand, false, "a program with a wrong word", (key, f, x));
+        *w ^= 1 << 31;
+        if said != Some(false) || plain || hand.yes == Some(true) {
+            limit(&format!("AUDIT: pair: an equality is left out: key {key:x} f {f} x {x}: {said:?}, {plain}"))
+        }
+    }
+}
 /// Room for one more program; if there is none, all programs go and the table with them (condition 25).
 pub fn room() -> usize {
     if st().clen + ROOM > WORDS {
@@ -910,13 +1200,31 @@ pub fn room() -> usize {
 #[cold]
 pub fn forget() {
     unsafe {
-        for e in (*addr_of_mut!(CACHE)).0.iter_mut() {
+        for e in (*addr_of_mut!(CACHE)).e.iter_mut() {
             e.key = 0
         }
+        FRONT.moved = 1
     }
-    st().clen = FIRST as usize;
+    st().clen = 2;
     if COUNT {
         st().st.restarts += 1
     }
 }
-pub static mut SC: Sc = unsafe { std::mem::zeroed() };
+pub static mut SC: Sc = super::compile::EMPTY;
+
+/// The test builds: the nodes that the programs' tables keep for the whole run (gone.rs).
+#[cfg(any(audit, tiny))]
+#[allow(static_mut_refs)]
+pub fn nodes_that_stay(one: &mut dyn FnMut(&'static str, u32)) {
+    let mut two = |whose, key: u64| {
+        one(whose, key as u32);
+        one(whose, (key >> 32) as u32)
+    };
+    unsafe {
+        CACHE.e.iter().for_each(|e| two("the programs of pairs", e.key));
+        LIFT.0.iter().for_each(|z| two("lifted terms", z.0));
+        BV.0.iter().for_each(|&n| two("the file's variables", n as u64));
+        super::one::PROG.0.iter().for_each(|p| two("the programs of domains", p[0] as u64));
+        super::one::memos().for_each(|(whose, key)| two(whose, key))
+    }
+}

@@ -159,6 +159,11 @@ unsafe impl GlobalAlloc for Memory {
             return given(System.alloc_zeroed(l));
         }
         let p = take(l.size());
+        // the compiler makes one `memset` of such a loop, which is right for a short one only (`heap::clear`)
+        if l.size() >= 2048 {
+            crate::heap::clear(p as usize, l.size().next_multiple_of(16));
+            return p;
+        }
         let mut i = 0;
         while i < l.size() {
             *(p.add(i) as *mut u128) = 0;

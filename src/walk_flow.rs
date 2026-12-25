@@ -22,7 +22,7 @@
 //! - `SLOTS[b - i]`, b = off + len + k of an environment, i >= k: i - k < len because closures are well scoped (the
 //!   reader rejects a loose variable, every closure is made with its environment); the same argument as in the walk
 //!   before. off and len are read when they are asked for: the engine changes both after an environment is made, no
-//!   copy of them is kept (`env_cut` in cases.py).
+//!   copy of them is kept.
 //! - A binder of the comparison, i < k: position t - 1 - i >= the length of the context, because k, l <= t less that
 //!   length: all three go up together, and a lookup sets k or l to 0.
 //! - Bits of `proofs`: argument n is below 64 there. A spine of 64 or more arguments has the bits 0 unless it is of 64
@@ -35,17 +35,21 @@
 //!   exact on both sides (`pair`: the other side has to have the same number; `f_slow`); else `nargs()`, which counts.
 //! - `mask` (64 bits, narrow 8): the last bit is "this one or a higher one", and then F_WIDE is set, also after the
 //!   variable is bound. With F_WIDE the mask is not read (`f_node`, `f_known`).
-//! - `range` (full at 65,535): only zero vs nonzero matters here.
+//! - `range` (full at 65,535): asked only whether it is 0; a node that would pass the end ends the program (heap.rs).
 //! - `work` (full at 255): asked only whether it is at least `WORK`; it decides which pairs are remembered, never an
 //!   answer.
+//! - `nargs` and `work` before `f_shape`: a quick look whether two nodes can have one shape; full on both sides asks for
+//!   nothing.
 //! - `Info.pmask` (64 bits, narrow 4): a bit that is missing says "not known to be a proof", and the argument is
 //!   compared.
 //!
 //! What is read here, and who else writes it (all source files looked through). A value someone else can change is read
 //! when it is asked for; what is copied is named with the reason.
 //! - `Env.off`: made by clo.rs and walk.rs; changed later by engine_type.rs. `Env.len`: the same makers; changed later
-//!   by engine_type.rs. NOT copied. (A version before kept `off + len` in the free field `pad`; after such a change it
-//!   was old, and `R c c` was accepted for `R b c`.)
+//!   by engine_type.rs, and by walk.rs (`argument_at`) and walk_app.rs: the one environment of a spine's domains gets
+//!   the length of the next domain, between two comparisons. So nothing that outlives a comparison may name an
+//!   environment by its number. NOT copied. (A version before kept `off + len` in the free field `pad`; after such a
+//!   change it was old, and `R c c` was accepted for `R b c`.)
 //! - `Env.ls`: the same makers; changed later by engine_type.rs (and walk_audit.rs). Not copied. Two environments with
 //!   the same ls (`pair`, `f_node`): both read at that moment.
 //! - Slots: filled by walk.rs, walk_eq.rs, engine_type.rs, engine_walk.rs, engine_inst.rs (one place), the context's by
@@ -63,8 +67,22 @@
 //! - The walk's record: `pairs`, `nf`, `round`, `memo` by `walk_eq` and here, `todo` and `sp` not used here; `seen` by
 //!   `walk_eq` after a yes. `pairs` is read again after every call.
 use super::*;
+use crate::shape::{self, one_shape, LEAST, VARS};
 use std::arch::x86_64::*;
 use std::ptr::{addr_of_mut, null_mut};
+
+/// The machine code of walk_loop.rs answers; the builds that ask more than an answer run the plain version here. The audit
+/// build runs both, one after the other (`both_ways`).
+const BY_HAND: bool = cfg!(not(any(audit, flow_audit, flow_attack, flow_plain)));
+#[cfg(audit)]
+static mut HAND: bool = false;
+#[inline(always)]
+fn by_hand() -> bool {
+    #[cfg(audit)]
+    return unsafe { HAND };
+    #[cfg(not(audit))]
+    BY_HAND
+}
 
 const LP: u32 = (F_LP as u32) << 24;
 /// range, tag, flags of a node in one word: closed and without level parameters if these bits are 0
@@ -76,7 +94,7 @@ struct Item {
     x: u64, // node below, environment above
     y: u64,
     kl: u64,     // k of x above, k of y below
-    t: u64,      // binders open in all, above; 0 below
+    t: u64,      // binders open in all, above; the round of the memory below (`now`). These four are the pair's key
     proofs: u64, // bit i: argument i is a proof
     n: u64,      // REST: what is left of the two spines is to be compared too
 }
@@ -97,6 +115,9 @@ const NONE: Item = Item { x: 0, y: 0, kl: 0, t: 0, proofs: 0, n: 0 };
 const REST: u64 = 1 << 32;
 #[cfg(flow_audit)]
 pub static mut AGAIN: u32 = 0;
+/// The audit compares the pairs one by one with those of the plain version, which has no numbers of shapes.
+#[cfg(flow_audit)]
+pub static mut NO_SHAPES: bool = false;
 static mut FLOW: Flow = Flow { cur: NONE, sp: null_mut(), items: [NONE; ROOM] };
 macro_rules! cur {
     ($f:ident) => {
@@ -117,6 +138,9 @@ macro_rules! sp {
         (*addr_of_mut!(FLOW)).sp
     };
 }
+// it uses the macros above
+#[path = "walk_loop.rs"]
+mod machine;
 #[inline(always)]
 fn first() -> *mut Item {
     unsafe { addr_of_mut!(FLOW.items) as *mut Item }
@@ -279,6 +303,84 @@ unsafe fn put(i: *mut Item, xn: u32, xe: u32, yn: u32, ye: u32) {
     p.add(2).write_volatile(yn);
     p.add(3).write_volatile(ye);
 }
+/// The binders open in all, above, and the round of the memory at this moment, below: the last word of a pair's key.
+/// Whoever writes a pair takes the round of that moment (`f_slots` changes it in the middle of a comparison).
+#[inline(always)]
+fn now(t: u64) -> u64 {
+    t >> 32 << 32 | w().round as u64
+}
+/// All pairs in their order, their counters, binders and round, and what each comparison came to: the plain version and
+/// the machine code must give the same trace.
+#[inline(always)]
+pub(super) fn trace(_words: &[u64]) {
+    #[cfg(any(audit, flow_trace))]
+    unsafe {
+        for &w in _words {
+            machine::LKE_W_TRACED = _mm_crc32_u64(machine::LKE_W_TRACED, w)
+        }
+    }
+}
+/// What was asked twice, by machine code and by the plain version, written when the program ends.
+#[cfg(audit)]
+fn both_report() {
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn print() {
+        let (c, q) = (&w().count, unsafe { crate::walk::ASKS });
+        eprintln!(
+            "audit: both: machine code and plain version agree: comparisons {} yes {} pairs {}; questions new {} yes {} no key {}",
+            c[0], c[2], c[1], q[0], q[1], q[2]
+        )
+    }
+    unsafe { atexit(print) };
+}
+/// The comparison twice from one state, by machine code and by the plain version: the same answer after the same pairs in
+/// the same order, and the same pairs to keep for the run. Every comparison of a declaration that is judged is asked here
+/// before it is made, the made-up ones of the judge, too.
+/// It rests on this: the machine code writes its stack, the memory of pairs (the round is in its key, and the plain run
+/// has another), `found` and the trace, nothing else; what lasts longer is written by Rust functions that both runs use.
+/// Whoever lets it write a table that lasts must give the plain run a table of its own, or it believes the other's entry.
+#[cfg(audit)]
+impl Kernel {
+    pub(super) fn both_ways(&mut self, x: Cl, y: Cl) {
+        if self.audit_skip() {
+            return;
+        }
+        let (w, m) = (w(), self.mark());
+        // what the judge changes for its own questions the machine code has as numbers
+        let before = (std::mem::replace(&mut w.end, E0), std::mem::replace(&mut w.remember, REMEMBER));
+        let [machine, plain] = [true, false].map(|hand| {
+            (w.pairs, w.sp, w.nf) = (0, 0, 0);
+            // the round is another one each time: counted from the first; where the rounds start again soon, from the start
+            if cfg!(tiny) {
+                w.round = crate::heap::LAST_ROUND
+            }
+            w.forget();
+            unsafe { (HAND, machine::LKE_W_TRACED, machine::LKE_W_BASE) = (hand, 0, w.round as u64) }
+            let yes = self.flow_eq(x, y) && !self.cl.full;
+            unsafe { HAND = false }
+            self.release(m);
+            (yes, w.pairs, unsafe { machine::LKE_W_TRACED }, w.found[..if yes { w.nf } else { 0 }].to_vec())
+        });
+        (w.end, w.remember) = before;
+        if machine != plain {
+            limit(&format!(
+                "AUDIT: the comparison by machine code and by the plain version: {x:?} {y:?}\n  {machine:x?}\n  {plain:x?}"
+            ))
+        }
+        w.count[0] += 1;
+        w.count[1] += plain.1 as u64;
+        w.count[2] += plain.0 as u64;
+        if w.count[0] == 1 {
+            both_report()
+        }
+    }
+}
+#[cfg(flow_trace)]
+pub(super) fn traced() -> u64 {
+    unsafe { machine::LKE_W_TRACED }
+}
 /// A half of the pair in work: 0 node of x, 1 its environment, 2 and 3 of y, 4 l, 5 k. One narrow read.
 #[inline(always)]
 unsafe fn half(i: usize) -> u32 {
@@ -307,12 +409,25 @@ impl Kernel {
     pub(super) fn flow_eq(&mut self, x: Cl, y: Cl) -> bool {
         unsafe {
             sp!() = first();
+            cur!(x) = 0;
             #[cfg(any(audit, flow_audit))]
-            if !cfg!(audit) || asks!(self) {
+            if !cfg!(audit) || asks!(self) && !by_hand() {
                 entry_asked(word(x), (self.cl.chain.len() as u64) << 32);
                 entry_asked(word(y), (self.cl.chain.len() as u64) << 32)
             }
-            let (kl, t) = ((x.k as u64) << 32 | y.k as u64, (self.cl.chain.len() as u64) << 32);
+            let (kl, t) = ((x.k as u64) << 32 | y.k as u64, now((self.cl.chain.len() as u64) << 32));
+            if by_hand() {
+                // Production entry is equal_slow only. Both Kernel::one
+                // and the two equal_c sites have already resolved both sides
+                // through every BVAR, without passing a local binder. Keep
+                // the general lookup for the separate audit entry points.
+                if !cfg!(audit) {
+                    debug_assert!(kl == 0 && nd(x.n).tag != BVAR && nd(y.n).tag != BVAR);
+                    return self.w_first(word(x), word(y), kl, t);
+                }
+                let ((x, k), (y, l)) = (look2(word(x), over(kl), t), look2(word(y), kl as u32, t));
+                return self.w_first(x, y, (k as u64) << 32 | l as u64, t);
+            }
             self.f_meet::<true>(word(x), word(y), kl, t) && self.flow(first())
         }
     }
@@ -323,14 +438,7 @@ impl Kernel {
         if !ROOT && w().pairs >= PAIRS {
             return broken("limit");
         }
-        // In the regular walk, Kernel::one has already followed both BVAR chains.
-        // Audit also calls walk_eq directly on arbitrary pairs.
-        let ((x, k), (y, l)) = if ROOT && !cfg!(any(audit, flow_audit)) {
-            debug_assert!(nd(x as u32).tag != BVAR && nd(y as u32).tag != BVAR);
-            ((x, over(kl)), (y, kl as u32))
-        } else {
-            (look2(x, over(kl), t), look2(y, kl as u32, t))
-        };
+        let ((x, k), (y, l)) = (look2(x, over(kl), t), look2(y, kl as u32, t));
         let s = self.pair::<true>(BASE, x as u32, over(x), y as u32, over(y), (k as u64) << 32 | l as u64, t, sp!());
         if s.is_null() {
             return false;
@@ -357,7 +465,8 @@ impl Kernel {
         sp: *mut Item,
     ) -> *mut Item {
         if COUNT {
-            w().pairs += 1
+            w().pairs += 1;
+            trace(&[two(xn, xe), two(yn, ye), kl, now(t).wrapping_sub(machine::LKE_W_BASE)])
         }
         let (r, q) = (off(xn), off(yn));
         'slow: {
@@ -378,6 +487,14 @@ impl Kernel {
                         if s != z && !self.lists(nd(hn), s, nd(hn), z) {
                             return null_mut();
                         }
+                    }
+                    // another head is another shape
+                    if r != q
+                        && b1(m, r, WORK_AT) == b1(m, q, WORK_AT)
+                        && b1(m, r, WORK_AT) >= LEAST
+                        && Kernel::f_shape(self, two(xn, xe), two(yn, ye), kl, t)
+                    {
+                        return sp;
                     }
                 } else {
                     let g = off(gn);
@@ -400,14 +517,20 @@ impl Kernel {
                 // argument i is a proof whatever the levels are: equal, because the arguments before it are (conditions
                 // 15 to 17)
                 let i = &*(opaque(inf(c) as *const Info as usize) as *const Info);
-                let proofs = if i.seen & S_TELE != 0 { i.pmask } else { self.tele(c).pmask };
+                let proofs = if i.seen & S_TELE != 0 {
+                    i.pmask
+                } else {
+                    let (x, y) = (clo(two(xn, xe), over(kl)), clo(two(yn, ye), kl as u32));
+                    let Some(m) = self.rec_first(c, n as usize, x, y) else { return null_mut() };
+                    m
+                };
                 if full(sp) {
                     return if broken("full") { sp } else { null_mut() };
                 }
                 // written before it is asked for: a pair met before leaves the place free
                 put(sp, xn, xe, yn, ye);
                 (*sp).kl = kl;
-                (*sp).t = t;
+                (*sp).t = now(t);
                 (*sp).proofs = proofs;
                 (*sp).n = n as u64;
                 if b1(m, r, WORK_AT) >= WORK && b1(m, q, WORK_AT) >= WORK && f_met::<true>(sp) {
@@ -469,6 +592,9 @@ impl Kernel {
     }
     #[inline(never)]
     unsafe fn flow_inner(&mut self, end: *mut Item) -> bool {
+        if by_hand() {
+            return self.w_loop(end);
+        }
         self.flow(end)
     }
     /// The pair at the top of the stack is taken: its arguments, from the last to the first.
@@ -587,14 +713,42 @@ impl Kernel {
         let (mut k, mut l) = (over(kl), kl as u32);
         loop {
             let (mut r, mut q) = (nd(x as u32), nd(y as u32));
+            // two applications whose heads are constants: nothing is opened, and they are the common kind
+            if r.tag == APP && q.tag == APP {
+                let (hf, hg) = (nd(r.head), nd(q.head));
+                if hf.tag == CONST && hg.tag == CONST {
+                    if x == y && k == l {
+                        return true;
+                    }
+                    let kl = (k as u64) << 32 | l as u64;
+                    if r.nargs < NARGS_64 {
+                        let s = self.pair::<false>(BASE, x as u32, over(x), y as u32, over(y), kl, t, sp!());
+                        if s.is_null() {
+                            return false;
+                        }
+                        sp!() = s;
+                        return true;
+                    }
+                    if x as u32 == y as u32 && self.f_node(x, y, kl, t) {
+                        return true;
+                    }
+                    return self.f_heads(x, y, kl, t);
+                }
+            }
             // a head that is no constant, or a `let`: opened first
             if r.tag == LET || r.tag == APP && nd(r.head).tag != CONST {
-                let c = self.core_at(clo(x, k), over(t));
-                (x, k, r) = (word(c), c.k, nd(c.n));
+                let (cw, ck) = self.core_at(x, k, over(t));
+                if cw != x && self.below(clo(cur!(x), over(cur!(kl))), clo(x, k)) {
+                    return false;
+                }
+                (x, k, r) = (cw, ck as u32, nd(cw as u32));
             }
             if q.tag == LET || q.tag == APP && nd(q.head).tag != CONST {
-                let c = self.core_at(clo(y, l), over(t));
-                (y, l, q) = (word(c), c.k, nd(c.n));
+                let (cw, ck) = self.core_at(y, l, over(t));
+                if cw != y && self.below(clo(cur!(x), over(cur!(kl))), clo(y, l)) {
+                    return false;
+                }
+                (y, l, q) = (cw, ck as u32, nd(cw as u32));
             }
             if x == y && k == l {
                 return true;
@@ -628,6 +782,10 @@ impl Kernel {
                     if x as u32 == y as u32 && self.f_node(x, y, kl, t) {
                         return true;
                     }
+                    // two nodes of one shape
+                    if x as u32 != y as u32 && r.work == q.work && r.work >= LEAST && Kernel::f_shape(self, x, y, kl, t) {
+                        return true;
+                    }
                     let (a, b) = (with(x, r.a), with(y, q.a));
                     if !(a as u32 == b as u32 && (a == b && k == l || facts(a as u32) & OPEN == 0)
                         || self.f_part(a, b, kl, t))
@@ -636,7 +794,7 @@ impl Kernel {
                     }
                     // no carry: a binder passed is a node of 32 bytes on both sides, and no pair is passed twice
                     // without being counted
-                    if k == u32::MAX || l == u32::MAX || over(t) == u32::MAX {
+                    if k >= LOCALS || l >= LOCALS || over(t) >= LOCALS {
                         return false;
                     }
                     (x, y, k, l, t) = (with(x, r.b), with(y, q.b), k + 1, l + 1, t + (1 << 32));
@@ -677,8 +835,9 @@ impl Kernel {
                 return false;
             }
             // the bits belong to the n arguments of the whole spine; the last `less` of them stand here
+            let Some(m) = self.rec_first(hf.a, n, clo(x, over(kl)), clo(y, kl as u32)) else { return false };
             if n <= 64 {
-                proofs = self.proofs(hf.a)
+                proofs = m
             }
         } else if hf.tag == NIL {
             if f != g {
@@ -695,7 +854,7 @@ impl Kernel {
         if full(sp) {
             return broken("full");
         }
-        *sp = Item { x, y, kl, t, proofs, n: less as u64 | if rest { REST } else { 0 } };
+        *sp = Item { x, y, kl, t: now(t), proofs, n: less as u64 | if rest { REST } else { 0 } };
         if nd(x as u32).work >= WORK
             && nd(y as u32).work >= WORK
             && (if rest { f_met::<false>(sp) } else { f_met::<true>(sp) })
@@ -705,13 +864,255 @@ impl Kernel {
         sp!() = sp.add(1);
         true
     }
+    /// Equal closures before constructing an Asked key. Called after both
+    /// lookups. A zero node is a position, not a closed term. The ordinary
+    /// comparison handles all cases of doubt, including conservative masks.
+    #[inline(always)]
+    pub(crate) unsafe fn same_inputs(x: u64, y: u64) -> bool {
+        let (a, b) = (x as u32, y as u32);
+        if a == 0 || b == 0 {
+            return false;
+        }
+        if a != b {
+            // The shape table contains exact words, not hashes. Only
+            // permanent file nodes are eligible. A zero word is unknown.
+            // Compare each loose variable by its rank below, as in f_shape.
+            if (a | b) >= E0 {
+                return false;
+            }
+            let key = *entry_of(shape::SH, a);
+            if key == 0 || key != *entry_of(shape::SH, b) {
+                return false;
+            }
+        }
+        let (p, q) = (nd(a), nd(b));
+        let flags = p.flags | q.flags;
+        if flags & F_WIDE != 0 {
+            return false;
+        }
+        if flags & F_LP != 0 && env(over(x)).ls != env(over(y)).ls {
+            return false;
+        }
+        // Identical terms or one shape: identical loose variables by rank.
+        // Each set bit denotes an in-bounds slot (k = l = 0 here).
+        if p.mask.count_ones() != q.mask.count_ones() {
+            return false;
+        }
+        p.mask == 0 || Self::slot_pairs_eq(p.mask, q.mask, s0(), ends(over(x), 0), ends(over(y), 0))
+    }
+
+    /// Two different nodes: the same term, because they have one shape (`shape.rs`), the same level parameters, and
+    /// variables that stand for the same things in the same order? False: nothing is known.
+    /// The cheap tests are asked first, before any register is saved: a call they end costs no push and no pop. The
+    /// variables are compared before `one_shape`, which may make shapes: a call that ends on a variable ends without
+    /// them, and a later call that asks for the node makes the same shape then (its number is the key's place, not the
+    /// order). The audit builds ask for the shapes first, so that they judge as many of them as before.
+    #[inline(never)]
+    unsafe extern "C" fn f_shape(k: *mut Kernel, x: u64, y: u64, kl: u64, t: u64) -> bool {
+        let _this = the_kernel(k);
+        let (xn, yn) = (x as u32, y as u32);
+        // the engine's nodes are dropped and their numbers given out again; the audit build forgets the shapes with them
+        #[cfg(not(audit))]
+        let end = E0;
+        #[cfg(audit)]
+        let end = w().end;
+        if xn >= end || yn >= end {
+            return false;
+        }
+        #[cfg(audit)]
+        _this.shape_crosswise(x, y, kl, t);
+        let (r, q) = (nd(xn), nd(yn));
+        let (m, o) = (r.mask, q.mask);
+        #[cfg(flow_audit)]
+        if NO_SHAPES {
+            return false;
+        }
+        // open, as many variables, and what a key can hold. The flags are read first, with the masks, so that the
+        // two addresses are dead before the counts: the counts then fit in caller-saved registers and the usual
+        // path saves nothing
+        let fl = r.flags | q.flags;
+        if fl & F_WIDE != 0 && !broken("sh_wide") {
+            return false;
+        }
+        let c = m.count_ones();
+        if c != o.count_ones() {
+            return false;
+        }
+        if c.wrapping_sub(1) >= VARS && (c == 0 || !broken("sh_count")) {
+            return false;
+        }
+        if fl & F_LP != 0 && env(over(x)).ls != env(over(y)).ls && !broken("sh_levels") {
+            return false;
+        }
+        Self::f_shape_open(x, y, kl, t, m, o)
+    }
+    /// The rest of `f_shape` (its own frame: the cheap tests above save no register). The variables are compared
+    /// first: `m` and `o` are the masks of x and y, with the same number of bits, 1 to VARS. `z` is `s0()`; the slot
+    /// of variable i of x is `slot_at(z, bx - i)`, and `px = z + 8 bx` is the slot of variable 0.
+    #[inline(never)]
+    unsafe fn f_shape_open(x: u64, y: u64, kl: u64, t: u64, mut m: u64, mut o: u64) -> bool {
+        let (k, l) = (over(kl), kl as u32);
+        let (bx, by) = (ends(over(x), k), ends(over(y), l));
+        let z = opaque(s0());
+        let this = the_kernel(KERNEL_AT);
+        #[cfg(any(audit, flow_audit))]
+        {
+            if !one_shape(x as u32, y as u32, this.facts.done) {
+                return false;
+            }
+            mask_as_theirs(x, over(kl), t);
+            mask_as_theirs(y, kl as u32, t)
+        }
+        // no binder passed: every variable is a slot
+        if kl == 0 && !broken("sh_last") && !broken("sh_vars") {
+            if !Self::slot_pairs_eq(m, o, z, bx, by) {
+                return false;
+            }
+        } else {
+            // binders passed: variable i < k (j < l) is a binder of the comparison, the rest are slots. Bits are
+            // taken lowest first, so once both are at or above k and l, every later one is a slot too: the bounds
+            // are asked once here, not for every variable.
+            loop {
+                let (i, j) = (m.trailing_zeros(), o.trailing_zeros());
+                if i >= k && j >= l {
+                    break;
+                }
+                m &= m - 1;
+                o &= o - 1;
+                let a = if i < k { ((t >> 32) - 1 - i as u64) << 32 } else { slot_at(z, bx.wrapping_sub(i)) };
+                let b = if j < l { ((t >> 32) - 1 - j as u64) << 32 } else { slot_at(z, by.wrapping_sub(j)) };
+                if a != b
+                    && !broken(if m == 0 { "sh_last" } else { "sh_vars" })
+                    && !(broken("sh_local") && (i < k || j < l))
+                {
+                    return false;
+                }
+                if m == 0 {
+                    break;
+                }
+            }
+            if m != 0 && !Self::slot_pairs_eq(m, o, z, bx, by) {
+                return false;
+            }
+        }
+        #[cfg(not(any(audit, flow_audit)))]
+        if !one_shape(x as u32, y as u32, this.facts.done) {
+            return false;
+        }
+        #[cfg(audit)]
+        this.shape_asked(x, y, kl, t);
+        true
+    }
+    /// Compare the slots of the variables named by the bits of m and o, lowest bit first: slot bx - i of x with
+    /// slot by - j of y. z is `s0()`, so `px = z + 8 bx` is the slot of variable 0 of x. True when every pair is
+    /// equal. m and o have the same number of bits, at least one. Every index is below the end of its environment
+    /// (closures are well scoped: i - k < len), so every load is inside SLOTS. The loop holds m, o, px, py in
+    /// registers and negates the bit numbers instead of subtracting them from the bounds; the bounds themselves are
+    /// not read again. The build for the attack files keeps the Rust loop, where `broken` can switch a check off.
+    #[inline(always)]
+    unsafe fn slot_pairs_eq(mut m: u64, mut o: u64, z: usize, bx: u32, by: u32) -> bool {
+        #[cfg(flow_attack)]
+        {
+            loop {
+                let (i, j) = (m.trailing_zeros(), o.trailing_zeros());
+                m &= m - 1;
+                o &= o - 1;
+                if slot_at(z, bx.wrapping_sub(i)) != slot_at(z, by.wrapping_sub(j))
+                    && !broken(if m == 0 { "sh_last" } else { "sh_vars" })
+                {
+                    return false;
+                }
+                if m == 0 {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(flow_attack))]
+        {
+            let (px, py) = (z.wrapping_add((bx as usize) << 3), z.wrapping_add((by as usize) << 3));
+            let r: u8;
+            std::arch::asm!(
+                "xor {r}, {r}",
+                "2:",
+                "tzcnt {i}, {m}",
+                "tzcnt {j}, {o}",
+                "neg {i}",
+                "neg {j}",
+                "mov {a}, [{px} + {i}*8]",
+                "cmp {a}, [{py} + {j}*8]",
+                "jne 4f",
+                "blsr {m}, {m}",
+                "blsr {o}, {o}",
+                "jnz 2b",
+                "mov {r}, 1",
+                "4:",
+                i = out(reg) _,
+                j = out(reg) _,
+                a = out(reg) _,
+                m = inout(reg) m,
+                o = inout(reg) o,
+                px = in(reg) px,
+                py = in(reg) py,
+                r = out(reg_byte) r,
+                options(nostack, readonly),
+            );
+            r != 0
+        }
+    }
+    /// Questions the walk does not ask, most of them wrong: each child of one node against each of the other, in the same
+    /// environments, which are long enough for a child. What is said yes to is judged as every yes (`shape_asked`).
+    #[cfg(audit)]
+    unsafe fn shape_crosswise(&mut self, x: u64, y: u64, kl: u64, t: u64) {
+        static mut INSIDE: bool = false;
+        let (r, q) = (nd(x as u32), nd(y as u32));
+        if INSIDE || r.tag != APP || q.tag != APP {
+            return;
+        }
+        INSIDE = true;
+        for a in [r.a, r.b] {
+            for b in [q.a, q.b] {
+                if a != b && nd(a).tag != BVAR && nd(b).tag != BVAR {
+                    shape::judge::COUNT[4] += 1;
+                    if Kernel::f_shape(self, two(a, over(x)), two(b, over(y)), kl, t) {
+                        shape::judge::COUNT[5] += 1
+                    }
+                }
+            }
+        }
+        INSIDE = false;
+    }
+    /// A yes of `f_shape`: the trees walked side by side, each variable read as the plain version reads it.
+    #[cfg(audit)]
+    unsafe fn shape_asked(&mut self, x: u64, y: u64, kl: u64, t: u64) {
+        let Some(vars) = shape::judge::variables(x as u32, y as u32) else { return };
+        let Some(vars) = vars else { limit("AUDIT: shape: yes, but the two trees are different") };
+        let theirs = |x: u64, k: u32, i: u32| {
+            if i < k {
+                two(0, over(t) - 1 - i)
+            } else {
+                let [n, e] = entry(over(x), i - k);
+                two(n, e)
+            }
+        };
+        for (i, j) in vars {
+            if theirs(x, over(kl), i) != theirs(y, kl as u32, j) {
+                limit("AUDIT: shape: yes, but a variable stands for something else")
+            }
+        }
+        shape::judge::COUNT[3] += 1;
+    }
     /// The same node in two environments: equal if every variable it reads and its level parameters are. False: nothing
     /// is known, and nothing of this attempt is kept.
     #[inline(never)]
     unsafe fn f_node(&mut self, x: u64, y: u64, kl: u64, t: u64) -> bool {
         let r = nd(x as u32);
-        if x as u32 == 0 || r.flags & F_LP != 0 && env(over(x)).ls != env(over(y)).ls || r.flags & F_WIDE != 0 {
+        if x as u32 == 0 || r.flags & F_LP != 0 && env(over(x)).ls != env(over(y)).ls {
             return false;
+        }
+        // the mask is not exact, also of a node that binds more than 64 variables itself. The range is: a closed node reads
+        // no environment, any other one is walked through
+        if r.flags & F_WIDE != 0 {
+            return r.range == 0;
         }
         let mut m = r.mask;
         let (k, l) = (over(kl), kl as u32);
@@ -732,6 +1133,7 @@ impl Kernel {
     }
     #[inline(never)]
     unsafe fn f_slots(&mut self, x: u64, y: u64, kl: u64, t: u64, mut m: u64) -> bool {
+        crate::tables::deep();
         // the pair in work stays what it is
         let keep = (*addr_of_mut!(FLOW)).cur;
         let (end, nf) = (sp!(), w().nf);
@@ -741,6 +1143,8 @@ impl Kernel {
             let i = m.trailing_zeros();
             m &= m - 1;
             let (a, b) = (at(s0(), ends(over(x), k), k, i, t), at(s0(), ends(over(y), l), l, i, t));
+            // whose variables they are
+            (cur!(x), cur!(kl)) = (x, kl);
             ok = a == b || self.f_part(a, b, 0, t) && self.flow_inner(end);
         }
         if !ok {
@@ -773,9 +1177,9 @@ unsafe fn f_met<const KEEP: bool>(i: *const Item) -> bool {
         return false;
     }
     let (x, y, kl) = ((*i).x, (*i).y, (*i).kl);
-    let h = (x ^ y.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - MEMO_BITS);
-    let m = w.memo.get_unchecked_mut(h as usize);
-    let t1 = if broken("top") { 0 } else { (*i).t } | if broken("round") { 7 } else { w.round as u64 };
+    let m = w.memo.get_unchecked_mut(memo_place(x, y));
+    let t = (*i).t;
+    let t1 = if broken("top") { 0 } else { t >> 32 << 32 } | if broken("round") { 7 } else { t as u32 as u64 };
     if m[0] == x && m[1] == y && (m[2] == kl || broken("binders")) && m[3] == t1 {
         return true;
     }

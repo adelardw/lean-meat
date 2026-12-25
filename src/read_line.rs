@@ -17,6 +17,18 @@ fn eight(d: u64) -> u32 {
     let d = d.wrapping_mul(100).wrapping_add(d >> 16) & 0x0000_FFFF_0000_FFFF;
     d.wrapping_mul(10000).wrapping_add(d >> 32) as u32
 }
+/// Shuffle masks that right-align the k digits of a number in its 8-byte lane, zeroing the rest.
+static SHUF: [u64; 9] = [
+    0x8080_8080_8080_8080,
+    0x0080_8080_8080_8080,
+    0x0100_8080_8080_8080,
+    0x0201_0080_8080_8080,
+    0x0302_0100_8080_8080,
+    0x0403_0201_0080_8080,
+    0x0504_0302_0100_8080,
+    0x0605_0403_0201_0080,
+    0x0706_0504_0302_0100,
+];
 /// Where the cursor stands. The bytes after the window are 0 for longer than any step here (`read_window::PAD`), and 0
 /// stops every step.
 #[derive(Clone, Copy)]
@@ -37,22 +49,36 @@ impl Cur {
     pub fn is<const N: usize>(&mut self, s: &[u8; N]) -> bool {
         self.lit(s).is_some()
     }
-    /// A natural under 2^32, without leading zeros.
+    /// A natural under 2^32, without leading zeros. Up to eight digits are read in one go, as the runs do: the
+    /// bytes are compared as digits and the digits are turned into a number by two multiply-adds.
     #[inline(always)]
     pub fn num(&mut self) -> Option<u32> {
-        let d = unsafe { (self.0 as *const u64).read_unaligned() } ^ 0x3030_3030_3030_3030;
-        // the lowest byte that is no digit gets its top bit, whatever happens above it
-        let n = (d.wrapping_add(0x7676_7676_7676_7676) | d) & 0x8080_8080_8080_8080;
-        if n == 0 {
-            return self.long(d);
+        unsafe {
+            let x = _mm_loadl_epi64(self.0 as *const __m128i);
+            let d = _mm_sub_epi8(x, _mm_set1_epi8(0x30));
+            // 0xff in the byte of each digit 0..9
+            let digit = _mm_cmpeq_epi8(_mm_min_epu8(d, _mm_set1_epi8(9)), d);
+            let k = (!(_mm_movemask_epi8(digit) as u32)).trailing_zeros();
+            if k == 0 || k > 1 && *self.0 == b'0' {
+                return None;
+            }
+            if k == 8 {
+                return self.long(_mm_cvtsi128_si64(x) as u64 ^ 0x3030_3030_3030_3030);
+            }
+            let m = _mm_cvtsi64_si128(SHUF[k as usize] as i64);
+            let v = _mm_madd_epi16(
+                _mm_packus_epi32(
+                    _mm_madd_epi16(
+                        _mm_maddubs_epi16(_mm_shuffle_epi8(d, m), _mm_set1_epi16(0x010a)),
+                        _mm_set1_epi32(0x0001_0064),
+                    ),
+                    _mm_setzero_si128(),
+                ),
+                _mm_set1_epi32(0x0001_2710),
+            );
+            self.0 = self.0.add(k as usize);
+            Some(_mm_cvtsi128_si32(v) as u32)
         }
-        let bits = n.trailing_zeros() & !7;
-        if bits == 0 || d as u8 == 0 && bits > 8 {
-            return None;
-        }
-        let d = eight(d << (64 - bits));
-        self.0 = unsafe { self.0.add((bits / 8) as usize) };
-        Some(d)
     }
     /// The number has eight digits, d, or more.
     #[inline(never)]
@@ -269,6 +295,7 @@ impl Kernel {
         };
         c.lit(b"}\n")?;
         let id = self.lv.mk(n);
+        self.lv.line(id);
         t.levels.push(id);
         DONE
     }
@@ -286,13 +313,18 @@ impl Kernel {
             c.lit(b",\"name\":")?;
             t.name(c)?;
             c.lit(b",\"nondep\":")?;
-            c.bool()?;
+            let nondep = c.bool()?;
             c.lit(b",\"type\":")?;
             let ty = self.node_ref(c)?;
             c.lit(b",\"value\":")?;
             let val = self.node_ref(c)?;
             c.lit(b"}}\n")?;
-            self.put(LET, ty, val, body, false)
+            let id = self.ex.nfile;
+            self.put(LET, ty, val, body, false)?;
+            if nondep {
+                crate::heap::set_nondep(id)
+            }
+            DONE
         } else if c.is(b"proj\":{\"idx\":") {
             let i = c.num()?;
             c.lit(b",\"struct\":")?;

@@ -1,7 +1,7 @@
 # lean-meat
 
 A single-threaded Lean 4 proof checker for Linux x86-64-v3 with ADX.
-This experimental fork builds on [bee-lean at f7d7975](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187).
+This fork incorporates [bee-lean 1.1.1](https://github.com/ma4ypic4y/bee-lean/tree/f3e7ba68015e963e8763ff8588c1ba03f7034f42).
 It inherits the original kernel, assembly and test suite.
 It has no formal verification of consistency.
 
@@ -9,7 +9,7 @@ It has no formal verification of consistency.
 
 ## Build and check
 
-Use Rust 1.99.1 or 1.100.0 and a system linker. No network access is needed for the build.
+For the measured build use Rust 1.99.1 and a system linker. No network access is needed for the build.
 
 ```sh
 bash build.sh
@@ -17,7 +17,14 @@ bash build.sh
 bash tests/run.sh
 ```
 
-The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f7d797550b83c3402fed4245b8bcfaade617c187#limits).
+The program reads lean4export NDJSON 3.1 or 3.2. Exit 0 means accepted relative to the declared axioms, 1 means rejected and 2 means declined. Limits include nesting depth and CPU features. The inherited tests allow a decline on negative inputs. See [upstream limits](https://github.com/ma4ypic4y/bee-lean/tree/f3e7ba68015e963e8763ff8588c1ba03f7034f42#limits).
+
+## Current development build (jet65)
+
+* When two applications have the same head and universe levels, compare their arguments in the current environment. The outer walk can defer up to six unresolved pairs without crossing a binder. Each pair still needs a successful conversion. A mismatch falls back to conversion of the whole application, since a definition may discard an argument.
+* Use a frequency filter to decide when to construct an expensive equality key. Reusing an answer requires an exact key match. Compile recurring comparison patterns on demand.
+* Adjust expression interning, application traversal and cache layout. This trades more memory for fewer instructions on Mathlib.
+* Train the compiler profile on an independent Lake export. See [measurements and reproduction](BENCHMARKS.md) for the procedure.
 
 ## 0.1.5
 
@@ -53,7 +60,6 @@ Run `python3 tests/deep_binders.py ./run` after building to exercise correct and
 ## Earlier changes
 
 * Nested inductives now check the parameter prefix of a direct recursive argument even when the enclosing container has no field of that parameter type. This aligns the verdict on nested-nonuniform-param with Lean. Other shapes of nested argument still rely on the inherited checks.
-* The bundled compiler profile was collected on the Lake export from Lean 4.36.0 using Rust 1.99.1. See arena/train.sh for the procedure. The build reuses the upstream symbol naming convention for profile matching. The profile targets throughput on libraries. The profile predates several optimizations. See BENCHMARKS.md for exact coverage.
 
 * The fast reader keeps operands in an existing SIMD register while resolving a collision and postpones the second set load until needed.
 * The file table starts with twice as many slots within the original size bounds. Growth still starts at two-thirds occupancy. This trades memory for fewer probes.
@@ -72,7 +78,7 @@ uv run lka.py build-test mathlib
 uv run lka.py run --checker lean-meat --test mathlib
 ```
 
-For a paired local measurement, build the original and the fork with the same compiler, then run the following with the dependencies of lka.py installed and perf enabled.
+For the older paired local measurement script, use the separate [pinned Arena revision](https://github.com/leanprover/lean-kernel-arena/tree/45589cc9cf94e5714a95c1d96b04bc58a35e8c04), build the original and the fork with the same compiler, then run the following with the dependencies of lka.py installed and perf enabled.
 
 ```sh
 python3 arena/benchmark.py /path/to/arena /path/to/mathlib.ndjson /path/to/bee-lean .

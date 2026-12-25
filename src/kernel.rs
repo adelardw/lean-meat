@@ -3,7 +3,7 @@
 //! `Copy`; every table is append-only between `mark` and `reset`.
 use crate::clo::Clos;
 use crate::env::{Env, Kind};
-use crate::heap::{is_file, limit, Exprs, E_KEEP};
+use crate::heap::{is_file, limit, Exprs, E_KEEP, LAST_ROUND};
 use crate::level::Levels;
 use crate::name::Names;
 use crate::prelude::Prelude;
@@ -68,6 +68,7 @@ pub struct Caches {
     pub rec_rhs: IdMap<(ExprId, NameId), ExprId>, // recursor head Const node and constructor -> rule rhs with levels
     pub unfold: IdMap<ExprId, ExprId>,            // a `Const` node to its value with the levels put in
     pub eq_parent: IdMap<ExprId, ExprId>,         // union-find of terms found definitionally equal
+    pub asked: IdSet<(ExprId, ExprId)>, // in a look: pairs found equal (`eq_parent` is not used there)
     pub neq: IdSet<(ExprId, ExprId)>, // pairs found NOT equal by comparing arguments (a hint only: see defeq.rs)
     pub unit_like: IdMap<ExprId, bool>, // unit-like answers for types (defeq.rs)
     /// values of native operations that were only an argument of another one and are too big to become literals
@@ -88,6 +89,7 @@ impl Caches {
             rec_rhs,
             unfold,
             eq_parent,
+            asked,
             neq,
             unit_like,
             big_nat,
@@ -102,6 +104,7 @@ impl Caches {
         rec_rhs.clear();
         unfold.clear();
         eq_parent.clear();
+        asked.clear();
         neq.clear();
         unit_like.clear();
         big_nat.clear();
@@ -128,7 +131,7 @@ impl Dmemo {
             self.slots = vec![(0, 0, 0); DMEMO_SIZE];
             self.gen = 1;
         } else {
-            self.gen = self.gen.wrapping_add(1);
+            self.gen = self.gen.wrapping_add(1) & LAST_ROUND;
             if self.gen == 0 {
                 for s in self.slots.iter_mut() {
                     s.2 = 0;
@@ -151,6 +154,27 @@ impl Dmemo {
     pub fn put(&mut self, key: u64, val: ExprId) {
         let i = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - DMEMO_BITS)) as usize;
         self.slots[i] = (key, val, self.gen);
+    }
+    /// The slot of `key` in the memo, worked out once for a `get_at` and the `put_at` that follows it.
+    #[inline(always)]
+    pub fn slot(key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - DMEMO_BITS)) as usize
+    }
+    /// `get` at a slot `slot(key)` already gave. The slot is below `DMEMO_SIZE`, the length `start` gives the table,
+    /// so the mask is the bound and no check is needed.
+    #[inline(always)]
+    pub fn get_at(&self, i: usize, key: u64) -> Option<ExprId> {
+        let (k, v, g) = unsafe { *self.slots.get_unchecked(i) };
+        if g == self.gen && k == key {
+            Some(v)
+        } else {
+            None
+        }
+    }
+    /// `put` at that slot.
+    #[inline(always)]
+    pub fn put_at(&mut self, i: usize, key: u64, val: ExprId) {
+        unsafe { *self.slots.get_unchecked_mut(i) = (key, val, self.gen) };
     }
 }
 
@@ -181,26 +205,67 @@ pub struct Kernel {
     /// work done for the current declaration; `guard` declines over the limit
     pub steps: u64,
     pub max_steps: u64,
+    pub looks: u32, // looks below a successor that are open (`below_succ`)
+    /// pairs that had their look (look.rs), until the engine's nodes are dropped
+    pub looked: IdSet<(ExprId, ExprId)>,
+    /// the memos of the looks, and the state of the prelude and the engine's nodes they belong to (`Eng::sig`)
+    pub look_c: Caches,
+    pub look_sig: u64,
     pub stack_base: usize,
     pub max_stack: usize,
     /// the file's format is 3.2.0 (flags in the export); false for 3.1.0
     pub format_320: bool,
+    /// the file, to look up what no node keeps
+    pub text: crate::copies::Text,
     pub dm_inst: Dmemo,
     pub dm_lift: Dmemo,
     pub dm_abs: Dmemo,
+    /// The kernel is reached by its address too (`the_kernel`): of what a `&mut` names rustc promises LLVM that nobody else
+    /// reaches it (`noalias`), but not when the type is pinned
+    pub pinned: std::marker::PhantomPinned,
+}
+
+/// The one kernel of a run, at an address the compiler knows: the head machine names its fields by address and keeps no
+/// register for them.
+static mut KERNEL: std::mem::MaybeUninit<Kernel> = std::mem::MaybeUninit::uninit();
+pub const KERNEL_AT: *mut Kernel = std::ptr::addr_of_mut!(KERNEL) as *mut Kernel;
+/// The kernel for a function that machine code calls. The address the machine code hands over is this one; taken from here
+/// the compiler knows it, in the function and in all that it calls. Who calls from Rust with its `self` must be told that the
+/// function may read and write the kernel, and two things see to it:
+/// - `Kernel` is pinned, so rustc never promises LLVM that what a `&mut Kernel` names is reached by nobody else;
+/// - `k` goes through an empty piece of machine code: the first statement here, outside every cfg, before anything that
+///   compares `k`. Behind `k == KERNEL_AT` LLVM writes the constant for `k`, the machine code is given the constant, no use
+///   of `k` is left, and the function counts as one that does not touch what its `self` names: its caller then drops what
+///   it puts back after the call. (An earlier state compared first, in the audit and the tiny build.)
+/// A function that begins with this is `#[inline(never)]`. A script of ours reads all of it from LLVM's own output.
+#[inline(always)]
+pub fn the_kernel(k: *mut Kernel) -> &'static mut Kernel {
+    let at: *mut Kernel;
+    unsafe { std::arch::asm!("/* {0} */", inout(reg) k => at, options(nostack, preserves_flags)) };
+    #[cfg(any(audit, tiny))]
+    if at != KERNEL_AT {
+        limit("AUDIT: a second kernel")
+    }
+    let _ = at;
+    unsafe { &mut *KERNEL_AT }
 }
 
 impl Kernel {
     /// `bytes`: the size of the export.
     pub fn new(bytes: usize) -> Kernel {
+        crate::tables::map_tables();
+        crate::pair::open();
         let here = 0u8;
         Kernel {
-            inst_memo: vec![Default::default(); crate::subst::INST_MEMO],
+            inst_memo: {
+                let mut v = vec![];
+                crate::heap::longer(&mut v, crate::subst::INST_MEMO);
+                v
+            },
             nm: Names::new(),
             lv: Levels::new(),
             ex: {
-                crate::info::map_infos();
-                crate::pair::map_ctx();
+                crate::shape::room(bytes);
                 Exprs::new(bytes)
             },
             env: Env::new(),
@@ -212,17 +277,23 @@ impl Kernel {
             depth: 0,
             steps: 0,
             max_steps: 4_000_000_000,
+            looks: 0,
+            looked: Default::default(),
+            look_c: Caches::default(),
+            look_sig: 0,
             stack_base: &here as *const u8 as usize,
-            max_stack: 1 << 30,
+            max_stack: crate::tables::RECURSION,
             dm_inst: Dmemo::default(),
             dm_lift: Dmemo::default(),
             dm_abs: Dmemo::default(),
             format_320: true,
+            text: Default::default(),
+            pinned: std::marker::PhantomPinned,
         }
     }
 
     /// Call it at the start of every function that can recurse deeply or loop: it declines when the stack, the number
-    /// of steps or the memory runs out. `main` starts the checker on a thread with a stack of `max_stack` + 64 MB.
+    /// of steps or the memory runs out. The checker runs on a stack that is larger (`tables::STACK_AT`).
     #[inline]
     pub fn guard(&mut self) -> R<()> {
         let here = 0u8;
@@ -241,6 +312,9 @@ impl Kernel {
         if self.ex.len() > 400_000_000 {
             return decline("too many expressions");
         }
+        if self.ex.neng > self.ex.room {
+            return decline("a look with too many terms");
+        }
         Ok(())
     }
 
@@ -248,8 +322,17 @@ impl Kernel {
     /// dropped.
     pub fn end_decl(&mut self, ok: bool) {
         self.c.clear();
+        // a block declares its types for a while and takes them back (`Env::remove`)
+        if self.env.recent.len() != 1 {
+            self.looks_end()
+        }
         if self.ex.made() > E_KEEP {
             self.clear_engine();
+            // a declaration that was refused ends the file, and what its block declared for a while is still there
+            #[cfg(any(audit, tiny))]
+            if ok {
+                crate::gone::from_tables(self)
+            }
         }
         self.depth = 0;
         self.steps = 0;
@@ -266,15 +349,78 @@ impl Kernel {
                 if !kept {
                     limit(&format!("internal: declaration {} keeps a temporary expression", self.nm.show(n)));
                 }
+                // without parameters no substitution is made, so none could miss one (`level::missing`)
+                let (ty, value) = (d.ty, if let Kind::Def { value, .. } = d.kind { value } else { 0 });
+                if d.uparams.is_empty() && (self.ex.has_param(ty) || self.ex.has_param(value)) {
+                    limit(&format!("internal: declaration {} names a level parameter it does not have", self.nm.show(n)));
+                }
+                #[cfg(audit)]
+                self.audit_params(d);
             }
         }
         self.env.recent.clear();
     }
+    /// Audit build: every level parameter in what the environment keeps of a declaration is one of its own. The levels
+    /// were asked for by the walk or by `check_closed_and_known`; here the whole graph is read again.
+    #[cfg(audit)]
+    fn audit_params(&self, d: &crate::env::Decl) {
+        let mut todo = vec![d.ty];
+        match &d.kind {
+            Kind::Def { value, .. } => todo.push(*value),
+            Kind::Rec(r) => todo.extend(r.rules.iter().map(|r| r.rhs)),
+            _ => {}
+        }
+        let mut seen: IdSet<ExprId> = IdSet::default();
+        while let Some(x) = todo.pop() {
+            if !self.ex.has_param(x) || !seen.insert(x) {
+                continue;
+            }
+            let ok = match self.node(x) {
+                crate::heap::Node::Sort(l) => self.lv.params_within(l, &d.uparams),
+                crate::heap::Node::Const(_, ls) => self.lv.list(ls).iter().all(|&l| self.lv.params_within(l, &d.uparams)),
+                crate::heap::Node::App(a, b) | crate::heap::Node::Lam(a, b) | crate::heap::Node::Pi(a, b) => {
+                    todo.extend([a, b]);
+                    true
+                }
+                crate::heap::Node::Let(a, v, b) => {
+                    todo.extend([a, v, b]);
+                    true
+                }
+                crate::heap::Node::Proj(_, _, y) => {
+                    todo.push(y);
+                    true
+                }
+                _ => true,
+            };
+            if !ok {
+                limit(&format!("AUDIT: declaration {} keeps a level parameter it does not have", self.nm.show(d.name)))
+            }
+        }
+    }
     /// Drop the engine's nodes and everything that names one of them. A new memo that keeps ids is cleared here, or
-    /// holds `ex.era`.
+    /// holds `ex.era`. The destructuring has no `..`: a new field must be listed here or the build fails. The test builds
+    /// look whether a number is left (gone.rs).
     pub fn clear_engine(&mut self) {
-        self.c.clear();
-        self.cl.clear_engine();
-        self.ex.reset();
+        #[rustfmt::skip]
+        let Kernel {
+            c, cl, ex, looked, look_c, look_sig: _,
+            // emptied when its next question begins, for the era is another one (`Eng::forget`)
+            en: _,
+            // the era stands in each entry
+            inst_memo: _,
+            // each call begins a round of its own
+            dm_inst: _, dm_lift: _, dm_abs: _, pinned: _,
+            // no nodes, or nodes of the file (`end_decl` asks for `env`)
+            nm: _, lv: _, env: _, facts: _, pre: _, depth: _, steps: _, max_steps: _, looks: _, stack_base: _, max_stack: _, format_320: _,
+            // lines and nodes of the file
+            text: _,
+        } = self;
+        c.clear();
+        looked.clear();
+        look_c.clear();
+        cl.clear_engine();
+        #[cfg(audit)]
+        crate::shape::judge::forget(ex.neng);
+        ex.reset()
     }
 }

@@ -1,0 +1,141 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"4b0b4e960f459d46bcc702df65fcda065cba602f","version":"4.38.0-rc1"}}}
+{"in": 1, "str": {"pre": 0, "str": "D"}}
+{"succ": 0, "il": 1}
+{"ie": 0, "sort": 1}
+{"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": false}}
+{"in": 2, "str": {"pre": 0, "str": "P"}}
+{"in": 3, "str": {"pre": 0, "str": "_"}}
+{"ie": 1, "const": {"name": 1, "us": []}}
+{"ie": 2, "sort": 0}
+{"ie": 3, "forallE": {"name": 3, "type": 1, "body": 2, "binderInfo": "default"}}
+{"axiom": {"name": 2, "levelParams": [], "type": 3, "isUnsafe": false}}
+{"in": 4, "str": {"pre": 0, "str": "h9"}}
+{"in": 5, "str": {"pre": 0, "str": "w0"}}
+{"in": 6, "str": {"pre": 0, "str": "w1"}}
+{"in": 7, "str": {"pre": 0, "str": "w2"}}
+{"in": 8, "str": {"pre": 0, "str": "w3"}}
+{"in": 9, "str": {"pre": 0, "str": "w4"}}
+{"in": 10, "str": {"pre": 0, "str": "w5"}}
+{"in": 11, "str": {"pre": 0, "str": "w6"}}
+{"in": 12, "str": {"pre": 0, "str": "w7"}}
+{"in": 13, "str": {"pre": 0, "str": "w8"}}
+{"axiom": {"name": 4, "levelParams": [5, 6, 7, 8, 9, 10, 11, 12, 13], "type": 1, "isUnsafe": false}}
+{"in": 14, "str": {"pre": 0, "str": "pf0"}}
+{"in": 15, "str": {"pre": 0, "str": "u0"}}
+{"in": 16, "str": {"pre": 0, "str": "u1"}}
+{"in": 17, "str": {"pre": 0, "str": "u2"}}
+{"in": 18, "str": {"pre": 0, "str": "u3"}}
+{"in": 19, "str": {"pre": 0, "str": "u4"}}
+{"in": 20, "str": {"pre": 0, "str": "u5"}}
+{"in": 21, "str": {"pre": 0, "str": "u6"}}
+{"in": 22, "str": {"pre": 0, "str": "u7"}}
+{"in": 23, "str": {"pre": 0, "str": "u8"}}
+{"ie": 4, "const": {"name": 2, "us": []}}
+{"param": 15, "il": 2}
+{"param": 16, "il": 3}
+{"succ": 3, "il": 4}
+{"imax": [2, 4], "il": 5}
+{"param": 17, "il": 6}
+{"max": [6, 2], "il": 7}
+{"succ": 7, "il": 8}
+{"max": [5, 8], "il": 9}
+{"succ": 6, "il": 10}
+{"imax": [3, 10], "il": 11}
+{"param": 18, "il": 12}
+{"max": [12, 3], "il": 13}
+{"succ": 13, "il": 14}
+{"max": [11, 14], "il": 15}
+{"succ": 12, "il": 16}
+{"imax": [6, 16], "il": 17}
+{"param": 19, "il": 18}
+{"max": [18, 6], "il": 19}
+{"succ": 19, "il": 20}
+{"max": [17, 20], "il": 21}
+{"succ": 18, "il": 22}
+{"imax": [12, 22], "il": 23}
+{"param": 20, "il": 24}
+{"max": [24, 12], "il": 25}
+{"succ": 25, "il": 26}
+{"max": [23, 26], "il": 27}
+{"succ": 24, "il": 28}
+{"imax": [18, 28], "il": 29}
+{"param": 21, "il": 30}
+{"max": [30, 18], "il": 31}
+{"succ": 31, "il": 32}
+{"max": [29, 32], "il": 33}
+{"succ": 30, "il": 34}
+{"imax": [24, 34], "il": 35}
+{"param": 22, "il": 36}
+{"max": [36, 24], "il": 37}
+{"succ": 37, "il": 38}
+{"max": [35, 38], "il": 39}
+{"succ": 36, "il": 40}
+{"imax": [30, 40], "il": 41}
+{"param": 23, "il": 42}
+{"max": [42, 30], "il": 43}
+{"succ": 43, "il": 44}
+{"max": [41, 44], "il": 45}
+{"succ": 42, "il": 46}
+{"imax": [36, 46], "il": 47}
+{"max": [2, 36], "il": 48}
+{"succ": 48, "il": 49}
+{"max": [47, 49], "il": 50}
+{"succ": 2, "il": 51}
+{"imax": [42, 51], "il": 52}
+{"max": [3, 42], "il": 53}
+{"succ": 53, "il": 54}
+{"max": [52, 54], "il": 55}
+{"ie": 5, "const": {"name": 4, "us": [9, 15, 21, 27, 33, 39, 45, 50, 55]}}
+{"ie": 6, "app": {"fn": 4, "arg": 5}}
+{"axiom": {"name": 14, "levelParams": [15, 16, 17, 18, 19, 20, 21, 22, 23], "type": 6, "isUnsafe": false}}
+{"in": 24, "str": {"pre": 0, "str": "t0"}}
+{"in": 25, "str": {"pre": 0, "str": "q"}}
+{"in": 26, "str": {"pre": 0, "str": "r"}}
+{"succ": 1, "il": 56}
+{"imax": [56, 1], "il": 57}
+{"succ": 56, "il": 58}
+{"max": [58, 56], "il": 59}
+{"succ": 59, "il": 60}
+{"max": [57, 60], "il": 61}
+{"succ": 58, "il": 62}
+{"imax": [0, 62], "il": 63}
+{"max": [1, 0], "il": 64}
+{"succ": 64, "il": 65}
+{"max": [63, 65], "il": 66}
+{"imax": [58, 56], "il": 67}
+{"succ": 62, "il": 68}
+{"max": [68, 58], "il": 69}
+{"succ": 69, "il": 70}
+{"max": [67, 70], "il": 71}
+{"succ": 68, "il": 72}
+{"imax": [1, 72], "il": 73}
+{"max": [62, 1], "il": 74}
+{"succ": 74, "il": 75}
+{"max": [73, 75], "il": 76}
+{"imax": [68, 68], "il": 77}
+{"max": [0, 68], "il": 78}
+{"succ": 78, "il": 79}
+{"max": [77, 79], "il": 80}
+{"imax": [62, 1], "il": 81}
+{"succ": 72, "il": 82}
+{"max": [82, 62], "il": 83}
+{"succ": 83, "il": 84}
+{"max": [81, 84], "il": 85}
+{"succ": 82, "il": 86}
+{"imax": [0, 86], "il": 87}
+{"max": [72, 0], "il": 88}
+{"succ": 88, "il": 89}
+{"max": [87, 89], "il": 90}
+{"imax": [82, 82], "il": 91}
+{"max": [56, 82], "il": 92}
+{"succ": 92, "il": 93}
+{"max": [91, 93], "il": 94}
+{"imax": [72, 58], "il": 95}
+{"max": [0, 72], "il": 96}
+{"succ": 96, "il": 97}
+{"max": [95, 97], "il": 98}
+{"succ": 98, "il": 99}
+{"ie": 7, "const": {"name": 4, "us": [61, 66, 71, 76, 80, 85, 90, 94, 99]}}
+{"ie": 8, "app": {"fn": 4, "arg": 7}}
+{"ie": 9, "const": {"name": 14, "us": [56, 0, 58, 1, 68, 62, 0, 82, 72]}}
+{"def": {"name": 24, "levelParams": [25, 26], "type": 8, "value": 9, "hints": {"regular": 1}, "safety": "safe", "all": [24]}}

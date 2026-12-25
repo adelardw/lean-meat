@@ -5,7 +5,10 @@ use std::io::{Read, Seek, SeekFrom};
 /// Bytes that can be read before the first and after the last line of the window; after the last one they are 0.
 pub const PRE: usize = 64;
 pub const PAD: usize = 512;
-const SIZE: usize = 4 << 20;
+/// Not longer than the reader's templates can count its lines at one go (`read_fast::STEPS`).
+pub const SIZE: usize = 1 << 20;
+/// No template and no step of the cursor passes over so many zeros.
+pub const STOP: usize = 128;
 
 pub struct Window {
     f: std::fs::File,
@@ -29,6 +32,23 @@ impl Window {
     #[inline(always)]
     pub fn ptr(&self) -> *const u8 {
         self.buf.as_ptr()
+    }
+    /// Where the line begins that holds the byte before `at`, or that ends with it; not before `lo`.
+    #[inline]
+    pub fn line_before(&self, at: usize) -> usize {
+        self.buf[self.lo..at].iter().rposition(|&b| b == b'\n').map_or(self.lo, |i| self.lo + i + 1)
+    }
+    /// The lines end in front of `at` for a while: what stands there is 0 as it is behind the window, until `go` puts it
+    /// back.
+    #[inline]
+    pub fn stop(&mut self, at: usize) -> [u8; STOP] {
+        let there = self.buf[at..at + STOP].try_into().unwrap();
+        self.buf[at..at + STOP].fill(0);
+        there
+    }
+    #[inline]
+    pub fn go(&mut self, at: usize, there: [u8; STOP]) {
+        self.buf[at..at + STOP].copy_from_slice(&there)
     }
     pub fn at(&self, a: usize, b: usize) -> &[u8] {
         &self.buf[a..b]
@@ -56,11 +76,17 @@ impl Window {
         self.base += (self.hi - PRE) as u64;
         self.have = PRE + rest;
         self.lo = PRE;
+        // A line longer than the window gets a longer one, but the lines after it do not: the templates can count the
+        // lines of SIZE bytes at one go, and in a longer window every run would have to look for a place to stop
+        // (`Kernel::run_some`).
+        let mut end = PRE + SIZE;
         loop {
             // no line ends in what is there
             let from = self.have;
-            while self.have < self.buf.len() - PAD && !self.eof {
-                let end = self.buf.len() - PAD;
+            if self.buf.len() < end + PAD {
+                self.buf.resize(end + PAD, 0)
+            }
+            while self.have < end && !self.eof {
                 match self.f.read(&mut self.buf[self.have..end]) {
                     Ok(0) => self.eof = true,
                     Ok(n) => self.have += n,
@@ -76,8 +102,7 @@ impl Window {
                 self.hi = self.have;
                 break;
             }
-            let n = self.buf.len() - PAD - PRE;
-            self.buf.resize(PRE + 2 * n + PAD, 0); // one line is longer than the window
+            end = PRE + 2 * (end - PRE); // one line is longer than the window
         }
         self.saved.copy_from_slice(&self.buf[self.hi..self.hi + PAD]);
         self.buf[self.hi..self.hi + PAD].fill(0);

@@ -16,6 +16,8 @@ struct Judge {
     roots: u64,
     typed: u64,
     steps: u64,
+    /// steps of the last question about a whole term
+    took: u64,
     era: u32,
     /// stamps to put back
     old: Vec<(u32, u32)>,
@@ -55,7 +57,9 @@ pub fn report() {
 impl Kernel {
     /// The walk accepted the closed term n under the parameters `up`, with the type `want`.
     pub(super) fn audit_root(&mut self, n: u32, up: u32, want: u32) {
-        if self.audit_skip() {
+        use crate::engine::audit_count::{now, NAMED};
+        let named = now().1 == NAMED;
+        if !named && self.audit_skip() {
             return;
         }
         let c = j();
@@ -79,10 +83,17 @@ impl Kernel {
                 self.show(want, 6)
             )),
             // out of steps or room; the walk has its own limits
-            Err(Stop::Decline(m)) if m.starts_with("too ") => c.n[2] += 1,
+            Err(Stop::Decline(m)) if m.starts_with("too ") => {
+                c.n[2] += 1;
+                let what = if nd(want).tag == SORT { "a whole type" } else { "a whole value" };
+                self.unjudged(&format!("{what}: no answer for {n}"), &Stop::Decline(m), c.took, &[n, want])
+            }
             Err(Stop::Decline(m)) => {
                 limit(&format!("AUDIT: the walk accepted the term {n}, the plain rules cannot judge it: {m}"))
             }
+        }
+        if named {
+            return;
         }
         self.audit_wrong(n, up, want);
         c.roots += 1;
@@ -125,8 +136,9 @@ impl Kernel {
         let (steps, max, d) = (self.steps, self.max_steps, std::mem::replace(&mut self.depth, 0));
         self.max_steps = steps + most;
         let judge = std::mem::replace(&mut self.en.judge, true);
-        let r = self.infer(n, true).and_then(|t| self.def_eq(t, want));
+        let r = self.aside(|k| k.infer(n, true).and_then(|t| k.def_eq(t, want)));
         self.en.judge = judge;
+        j().took = self.steps - steps;
         (self.steps, self.max_steps, self.depth) = (steps, max, d);
         self.c.clear();
         match r {
@@ -151,23 +163,31 @@ impl Kernel {
         }
         let mut memo = IdMap::default();
         let here = self.cl.here();
-        let (Ok(a), Ok(b)) = (self.plain_force(cl(n, here), &mut memo), self.plain_force(t, &mut memo)) else {
-            c.n[4] += 1;
-            return;
+        let two = self.plain_force(cl(n, here), &mut memo).and_then(|a| Ok((a, self.plain_force(t, &mut memo)?)));
+        let (a, b) = match two {
+            Ok(x) => x,
+            Err(e) => {
+                c.n[4] += 1;
+                return self.unjudged(&format!("{who}: no term for {n}"), &e, 0, &[]);
+            }
         };
         let d = std::mem::replace(&mut self.depth, (self.cl.chain.len() as u32).max(nd(a).cell.max(nd(b).cell) as u32));
         let (steps, max) = (self.steps, self.max_steps);
         self.max_steps = steps + c.steps;
         let judge = std::mem::replace(&mut self.en.judge, true);
-        let r = self.infer(a, false);
+        let r = self.aside(|k| k.infer(a, false));
         self.en.judge = judge;
+        let took = self.steps - steps;
         (self.steps, self.max_steps, self.depth) = (steps, max, d);
         match r {
             Ok(ty) => self.audit_nodes(who, ty, b),
             Err(Stop::Reject(m)) => {
                 limit(&format!("AUDIT: {who}: the plain rules find no type: {m}\n  {}", self.show(a, 6)))
             }
-            Err(_) => c.n[4] += 1,
+            Err(e) => {
+                c.n[4] += 1;
+                self.unjudged(&format!("{who}: no answer for the type of {a}"), &e, took, &[a])
+            }
         }
     }
     /// n with one place changed, put to the walk. n is closed and was accepted a moment ago; the context is empty.
@@ -189,6 +209,8 @@ impl Kernel {
             // like the stamps: what a refused term left in `Kept` was never finished. In the product a refusal ends the
             // run
             super::kept_anew();
+            let copies = crate::alike::state();
+            super::walk_both::begin();
             let mut yes = None;
             self.ask_made_up(|k| {
                 yes = Some(match k.audit_walked(v, want) {
@@ -199,8 +221,13 @@ impl Kernel {
                     },
                 })
             });
+            if let Some(a @ (0 | 1)) = yes {
+                let first = if a == 1 { Ok(0) } else { reject("") };
+                let _ = self.aside(|k| k.both(v, want, |k, v, t| k.audit_walked(v, t).map(|()| 0), first));
+            }
             c.inside = false;
             super::kept_anew();
+            crate::alike::put_back(&copies);
             self.en.ask.on = on;
             self.cl.chain.truncate(0);
             self.cl.begin();
@@ -254,10 +281,6 @@ impl Kernel {
                 continue;
             }
             j().old.push((m, unsafe { std::mem::replace(&mut *stamp(m), 0) }));
-            // `const_sub_slow` keeps the last constant with this number
-            if nd(m).tag == CONST {
-                w().subs[number_of(m) as usize & 0x3fff] = [0, 0]
-            }
             let r = *nd(m);
             match r.tag {
                 APP | LAM | PI => todo.extend([r.a, r.b]),

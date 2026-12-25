@@ -4,6 +4,7 @@ use crate::inductive::*;
 use crate::json::{self, Json};
 use crate::kernel::*;
 use crate::level::LNode;
+use crate::name::FileNames;
 use crate::nat::Nat;
 use crate::read_window::*;
 use std::io::Write;
@@ -12,11 +13,14 @@ use std::io::Write;
 pub struct Tables {
     /// format 3.2.0: inductive types carry the five flags and `byteArrayVal` exists
     pub has_flags: bool,
-    pub names: Vec<NameId>,
+    pub names: FileNames,
     pub levels: Vec<LevelId>,
     /// None: expression i is node i + 1. A file that repeats an expression, or has `mdata`, gets a map from that block
     /// on
     map: Option<Vec<ExprId>>,
+    /// a line of the file is `mdata`: no node keeps it, and Lean compares the types of a block and its recursors, and the
+    /// quotient constants, as they are written; what a recursor holds may come out of a definition as well
+    mdata: bool,
     /// where the lines after the last declaration begin: place in the file, number of names and levels
     block: (u64, usize, usize),
     /// read that block again, with a map
@@ -31,6 +35,9 @@ pub struct Tables {
     /// answer is Decline. What was read is written to the standard output if `LKE_DUMP=1`, so that two readers can be
     /// compared byte for byte.
     pub read_only: bool,
+    /// Debugging, with `read_only`: the number of the file's first expression (`LKE_FIRST=n`), so that a small file can
+    /// have numbers of nine digits. Else 0.
+    from: u32,
     log: Option<Box<std::io::BufWriter<std::io::Stdout>>>,
     /// Test builds only, `LKE_PLAIN=1`: only the plain JSON parser reads.
     pub plain: bool,
@@ -84,6 +91,10 @@ fn as_nat<'a>(j: &'a Json, what: &str) -> R<&'a str> {
     match j {
         Json::Num(s) => {
             let b = s.as_bytes();
+            if b == b"-0" {
+                // Lean's reader takes it for 0, and no exporter writes it: a limit of ours, not a fault of the file
+                return decline(format!("{what}: a zero with a sign"));
+            }
             if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) {
                 return reject(format!("{what}: not a natural: {s}"));
             }
@@ -108,6 +119,12 @@ fn as_u32(j: &Json, what: &str) -> R<u32> {
             .ok_or_else(|| Stop::Reject(format!("{what}: too large: {s}")))?;
     }
     Ok(v)
+}
+/// A number that may be larger than ours without a fault of the file, and then means what the largest means: the height
+/// in a definition's hint (it only orders the unfolding) and the field of a projection (no structure has so many; one
+/// that is used is refused as a field that is not there).
+fn as_u32_or_most(j: &Json, what: &str) -> R<u32> {
+    Ok(as_nat(j, what)?.parse().unwrap_or(u32::MAX))
 }
 
 fn has(o: &[(String, Json)], k: &str) -> bool {
@@ -169,16 +186,9 @@ fn parse_hint(j: &Json) -> R<Hint> {
         },
         Json::Obj(o) => {
             check_keys(o, &["regular"], "def.hints")?;
-            Ok(Hint::Regular(as_u32(field(o, "regular"), "def.hints.regular")?))
+            Ok(Hint::Regular(as_u32_or_most(field(o, "regular"), "def.hints.regular")?))
         }
         _ => reject("def.hints: expected a string or an object"),
-    }
-}
-
-/// The numbers of names in the file are used times 4 in 32 bits. (Equal names have one id, so `Names` counts fewer.)
-pub fn name_limit(n: usize) {
-    if n >= 1 << 28 {
-        crate::heap::limit("too many lines with names")
     }
 }
 
@@ -249,7 +259,6 @@ impl Kernel {
         let k = if has_str { "str" } else { "num" };
         check_keys(o, &["in", k], "name")?;
         let idx = as_u32(field(o, "in"), "in")?;
-        name_limit(t.names.len());
         if idx as usize != t.names.len() {
             return reject(format!("in: expected {}, got {idx}", t.names.len()));
         }
@@ -306,6 +315,7 @@ impl Kernel {
             _ => unreachable!(),
         };
         let id = self.lv.mk(node);
+        self.lv.line(id);
         t.levels.push(id);
         Ok(())
     }
@@ -390,20 +400,33 @@ impl Kernel {
                 let ty = self.expr_ref(t, field(b, "type"))?;
                 let val = self.expr_ref(t, field(b, "value"))?;
                 let body = self.expr_ref(t, field(b, "body"))?;
-                let _ = as_bool(field(b, "nondep"), "letE.nondep")?;
-                self.mk_let(ty, val, body)
+                let nondep = as_bool(field(b, "nondep"), "letE.nondep")?;
+                let e = self.mk_let(ty, val, body);
+                if e == next && nondep {
+                    crate::heap::set_nondep(e)
+                } else if (crate::heap::nd(e).flags & crate::heap::F_NONDEP != 0) != nondep {
+                    self.text.two_lets.insert(e);
+                }
+                e
             }
             "proj" => {
                 let p = as_obj(field(o, "proj"), "proj")?;
                 check_keys(p, &["typeName", "idx", "struct"], "proj")?;
                 let s = self.name_ref(t, field(p, "typeName"))?;
-                let i = as_u32(field(p, "idx"), "proj.idx")?;
+                let i = as_u32_or_most(field(p, "idx"), "proj.idx")?;
                 let x = self.expr_ref(t, field(p, "struct"))?;
                 self.mk_proj(s, i, x)
             }
             "natVal" => {
                 let s = as_str(field(o, "natVal"), "natVal")?;
-                let n = Nat::from_decimal(s).ok_or_else(|| Stop::Reject(format!("natVal: bad natural {s:?}")))?;
+                let n = match Nat::from_decimal(s) {
+                    Some(n) => n,
+                    // as with `-0`: Lean's reader takes it
+                    None if s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit()) => {
+                        return decline("natVal: a zero in front")
+                    }
+                    None => return reject(format!("natVal: bad natural {s:?}")),
+                };
                 self.mk_nat(n)
             }
             "strVal" => {
@@ -420,6 +443,7 @@ impl Kernel {
                 check_keys(m, &["expr", "data"], "mdata")?;
                 let e = self.expr_ref(t, field(m, "expr"))?;
                 let _ = as_obj(field(m, "data"), "mdata.data")?;
+                t.mdata = true;
                 if cfg!(twins) {
                     let r = *crate::heap::nd(e);
                     let id =
@@ -436,7 +460,10 @@ impl Kernel {
             self.node_facts(next)
         }
         match &mut t.map {
-            Some(m) => m.push(id),
+            Some(m) => {
+                self.ex.merged |= id < next;
+                m.push(id);
+            }
             None => t.again = id != next, // `mdata`: this line has no node of its own
         }
         Ok(())
@@ -670,7 +697,12 @@ impl Kernel {
         t.say(|| format!("def {name} {up:?} {ty} {value} {hint:?} {unsafe_}"));
         self.take(t, "def", unsafe_, &[(name, up.len(), ty)], |k| {
             k.add_def(name, up, ty, value, hint).and_then(|()| k.after_decl(name))
-        })
+        })?;
+        // reading alone adds nothing; the mark is for a test of the flags, as `info::make` gives it
+        if SWITCHES && t.read_only {
+            crate::info::inf_mut(name).hint |= crate::heap::nd(value).flags & crate::heap::F_BIG
+        }
+        Ok(())
     }
     pub fn take_thm(&mut self, t: &mut Tables, name: NameId, up: Vec<NameId>, ty: ExprId, value: ExprId) -> R<()> {
         t.say(|| format!("thm {name} {up:?} {ty} {value}"));
@@ -690,10 +722,16 @@ impl Kernel {
     }
     fn take_quot(&mut self, t: &mut Tables, name: NameId, up: Vec<NameId>, ty: ExprId, kind: QuotKind) -> R<()> {
         t.say(|| format!("quot {name} {up:?} {ty} {kind:?}"));
+        if t.mdata {
+            return decline("a quotient constant behind `mdata`");
+        }
         self.take(t, "quot", false, &[(name, up.len(), ty)], |k| k.add_quot(name, up, ty, kind))
     }
     pub fn take_block(&mut self, t: &mut Tables, b: Block, unsafe_: bool) -> R<()> {
         t.say(|| format!("inductive {b:?} {unsafe_}"));
+        if t.mdata {
+            return decline("an inductive type behind `mdata`");
+        }
         let mut all: Vec<(NameId, usize, ExprId)> = vec![];
         if t.read_only {
             all.extend(b.types.iter().map(|x| (x.name, x.uparams.len(), x.ty)));
@@ -702,10 +740,13 @@ impl Kernel {
         }
         let first = b.types.first().map(|x| x.name);
         let shown = if t.trace { &[(first.unwrap_or(0), 0, 0)][..] } else { &all[..] };
+        self.text.lines = t.map.take();
+        self.text.names = t.names.len();
         let r = self.take(t, "inductive", unsafe_, if t.read_only { &all } else { shown }, |k| {
             k.add_inductive(b)?;
             first.map_or(Ok(()), |n| k.after_decl(n))
         });
+        t.map = self.text.lines.take();
         if !unsafe_ && !t.again {
             self.new_block()
         }
@@ -808,6 +849,7 @@ impl Kernel {
         self.facts.unknown = 0;
         self.ex.dedup = true;
         t.names.truncate(names);
+        self.lv.lines_back(&t.levels[levels..]);
         t.levels.truncate(levels);
         t.map = Some(crate::heap::ids(crate::heap::id_of(1), first).collect());
         t.again = false;
@@ -819,20 +861,16 @@ impl Kernel {
 
     /// Read the whole file line by line, check every declaration when its line comes. Ok(()): everything is accepted.
     pub fn check_file(&mut self, file: std::fs::File) -> R<()> {
-        crate::facts::map_facts();
         let bytes = file.metadata().map_or(0, |m| m.len() as usize);
         self.nm.room(bytes);
         let on = |v: &str| SWITCHES && std::env::var(v).map(|v| v != "0").unwrap_or(false);
         let read_only = on("LKE_READ_ONLY");
         let mut t = Tables {
             has_flags: true,
-            names: {
-                let mut v = Vec::with_capacity(bytes / 1000 + 1);
-                v.push(0);
-                v
-            },
+            names: FileNames::new(),
             levels: vec![0],
             map: None,
+            mdata: false,
             block: (0, 1, 1),
             again: false,
             unsafe_seen: false,
@@ -841,6 +879,7 @@ impl Kernel {
             ndecl: 0,
             trace: on("LKE_TRACE"),
             read_only,
+            from: 0,
             log: (read_only && on("LKE_DUMP")).then(|| Box::new(std::io::BufWriter::new(std::io::stdout()))),
             plain: on("LKE_PLAIN") || cfg!(narrow),
             fast: Default::default(),
@@ -850,6 +889,20 @@ impl Kernel {
         if t.plain {
             t.map = Some(vec![])
         }
+        if SWITCHES && read_only {
+            t.from = std::env::var("LKE_FIRST").map_or(0, |v| v.parse().expect("LKE_FIRST=n"));
+        }
+        if t.from != 0 {
+            // as if so many had come: their records are zero, so none can be a child
+            self.ex.nfile = crate::heap::id_of(t.from + 1);
+            self.facts.done = self.ex.nfile;
+            self.ex.ftab = 1 << 28;
+            crate::engine_loop::loop_ftab(self.ex.ftab);
+            if t.plain {
+                t.map = Some(vec![0; t.from as usize])
+            }
+        }
+        self.text.file = file.try_clone().ok();
         let mut w = Window::new(file);
         let r = self.read_all(&mut t, &mut w);
         if t.log.is_some() {
@@ -868,7 +921,7 @@ impl Kernel {
         if t.unsafe_seen {
             return decline("an unsafe or partial declaration was not added");
         }
-        Ok(())
+        self.names_of_copies()
     }
     fn read_all(&mut self, t: &mut Tables, w: &mut Window) -> R<()> {
         loop {
@@ -898,16 +951,21 @@ impl Kernel {
         fn bytes<T>(p: *const T, n: usize) -> &'static [u8] {
             unsafe { std::slice::from_raw_parts(p as *const u8, n * std::mem::size_of::<T>()) }
         }
-        let n = self.ex.filed();
-        t.say(|| format!("end {r:?} nodes {n} unknown {} not in the table {}", self.facts.unknown, self.ex.missing()));
+        let (n, from) = (self.ex.filed(), t.from as usize);
+        let missing = if from == 0 { self.ex.missing() } else { 0 };
+        t.say(|| format!("end {r:?} nodes {n} unknown {} not in the table {missing}", self.facts.unknown));
         let mut l = t.log.take().unwrap();
         for i in 0..t.names.len() {
-            let _ = writeln!(l, "n {} {}", t.names[i], self.nm.show(t.names[i]));
+            let n = *t.names.get(i).unwrap();
+            let _ = writeln!(l, "n {n} {}", self.nm.show(n));
+            if crate::info::inf(n).hint & crate::info::H_EARLY != 0 {
+                let _ = writeln!(l, "early {i}");
+            }
         }
         for i in 0..t.levels.len() {
             let _ = writeln!(l, "l {} {:?}", t.levels[i], self.lv.get(t.levels[i]));
         }
-        let used = crate::heap::ids(crate::heap::id_of(1), self.ex.nfile)
+        let used = crate::heap::ids(crate::heap::id_of(t.from + 1), self.ex.nfile)
             .map(crate::heap::nd)
             .filter(|r| r.tag == crate::heap::CONST)
             .map(|r| r.b)
@@ -925,13 +983,8 @@ impl Kernel {
         for b in &self.ex.bigs {
             let _ = writeln!(l, "b {}", b.to_decimal());
         }
-        let _ = l.write_all(bytes(crate::heap::NODES, n + 1));
-        let _ = l.write_all(bytes(crate::heap::LPSETS, n + 1));
-        // Preserve the reader dump format without a resident table of Pi bodies.
-        for r in unsafe { std::slice::from_raw_parts(crate::heap::NODES, n + 1) } {
-            let body = if r.tag == crate::heap::PI { r.b } else { 0 };
-            let _ = l.write_all(&body.to_ne_bytes());
-        }
+        let _ = l.write_all(bytes(crate::heap::NODES.wrapping_add(from), n + 1 - from));
+        let _ = l.write_all(bytes(crate::heap::LPSETS.wrapping_add(from), n + 1 - from));
         let _ = l.flush();
     }
 }
